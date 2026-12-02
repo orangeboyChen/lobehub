@@ -1,10 +1,21 @@
 diff --git a/src/store/chat/slices/agentRun/actions/transports/gateway/gateway.ts b/src/store/chat/slices/agentRun/actions/transports/gateway/gateway.ts
-index 8a333be3bc..e771ab0144 100644
 --- a/src/store/chat/slices/agentRun/actions/transports/gateway/gateway.ts
 +++ b/src/store/chat/slices/agentRun/actions/transports/gateway/gateway.ts
-@@ -1518,0 +1519 @@ export class GatewayActionImpl {
+@@ -1511,8 +1511,9 @@
+         });
+       }
+     });
+
 +    let terminalTopicSettle: Promise<boolean> | undefined;
-@@ -1525,0 +1527,10 @@ export class GatewayActionImpl {
+     const eventHandler = createGatewayEventHandler(this.#get, {
+       assistantMessageId: result.assistantMessageId,
+       context: resolvedMessageContext,
+       // Server-side operation id — needed for tool_result dispatch back over
+@@ -1534,8 +1535,18 @@
+           ? 'sub_agent'
+           : 'top_level') as RunScope,
+         runtimeType: 'gateway',
+       }),
 +      onRunTerminal: ({ succeeded }) => {
 +        if (!result.topicId || continuesGroupMember) return;
 +        terminalTopicSettle = this.settleTopicOperation({
@@ -15,19 +26,51 @@ index 8a333be3bc..e771ab0144 100644
 +          topicId: result.topicId,
 +        });
 +      },
-@@ -1572 +1583 @@ export class GatewayActionImpl {
+     });
+
+     // Demux the supervisor's WebSocket: with single-connection multiplexing
+     // this WS also carries each broadcast member's streaming events (forwarded
+@@ -1564,9 +1575,9 @@
+           heteroType: result.heteroType,
+           serverOperationId: result.operationId,
+           topicId: result.topicId,
+         }),
 -      onSessionComplete: ({ authFailed, completion, succeeded, terminalReceived }) => {
 +      onSessionComplete: async ({ authFailed, completion, succeeded, terminalReceived }) => {
-@@ -1602 +1613,5 @@ export class GatewayActionImpl {
+         // The shared run lifecycle completes the op on `agent_runtime_end` / `error`;
+         // this is the terminal-missing fallback so the op never sticks `running`.
+         if (!terminalReceived) this.#get().completeOperation(gatewayOpId);
+
+@@ -1594,9 +1605,13 @@
+           succeeded,
+         });
+
+         // The supervisor still owns the topic while a member continuation ends.
 -        if (result.topicId && !continuesGroupMember) {
 +        if (
 +          result.topicId &&
 +          !continuesGroupMember &&
 +          !(terminalTopicSettle && (await terminalTopicSettle))
 +        ) {
-@@ -1906,0 +1922 @@ export class GatewayActionImpl {
+           // The server already settled this topic: the runtime's `finish`
+           // executor settles to 'unread' before it publishes the terminal event
+           // this callback rides on, so by now the mark is legitimately gone and
+           // a settle from here would only ever return 'missing'.
+@@ -1901,8 +1916,9 @@
+       this.#get().completeOperation(gatewayOpId);
+       return;
+     }
+
 +    let terminalTopicSettle: Promise<boolean> | undefined;
-@@ -1913,0 +1930,9 @@ export class GatewayActionImpl {
+     const eventHandler = createGatewayEventHandler(this.#get, {
+       assistantMessageId,
+       context,
+       // Server-side operation id — needed for tool_result dispatch back over
+@@ -1916,8 +1932,17 @@
+         runId: gatewayOpId,
+         runScope: (context.scope === 'sub_agent' ? 'sub_agent' : 'top_level') as RunScope,
+         runtimeType: 'gateway',
+       }),
 +      onRunTerminal: ({ succeeded }) => {
 +        terminalTopicSettle = this.settleTopicOperation({
 +          agentShareId,
@@ -37,12 +80,37 @@ index 8a333be3bc..e771ab0144 100644
 +          topicId,
 +        });
 +      },
-@@ -1950 +1975 @@ export class GatewayActionImpl {
+     });
+
+     // Same demux as the initial-run path: a reconnected supervisor WS can also
+     // receive forwarded member events, so route them away from the supervisor
+@@ -1944,9 +1969,9 @@
+           heteroType,
+           serverOperationId: operationId,
+           topicId,
+         }),
 -      onSessionComplete: ({ authFailed, completion, succeeded, terminalReceived }) => {
 +      onSessionComplete: async ({ authFailed, completion, succeeded, terminalReceived }) => {
-@@ -1962,0 +1988 @@ export class GatewayActionImpl {
+         // A reconnect-local operation has no remaining work once the session
+         // completion callback fires. Real streamed terminals are completed by
+         // the shared run lifecycle; every terminal-missing fallback (including
+         // the preserved external producer case below) must close it here.
+@@ -1957,8 +1982,10 @@
+           const { agentId } = context;
+           if (!agentShareId) this.#retireExternalRow({ agentId, operationId, topicId });
+           return;
+         }
++
 +        if (terminalTopicSettle && (await terminalTopicSettle)) return;
-@@ -2486,0 +2513,34 @@ export class GatewayActionImpl {
+
+         const effectiveSucceeded = isSuccessfulGatewayCompletion({
+           authFailed,
+           completion,
+@@ -2481,8 +2508,42 @@
+       }),
+     );
+   };
+
 +  /** Settle a terminal event before the Gateway session disconnects. */
 +  private settleTopicOperation = (params: {
 +    agentShareId?: string;
@@ -77,6 +145,10 @@ index 8a333be3bc..e771ab0144 100644
 +      : Promise.resolve(true);
 +  };
 +
+   /**
+    * Await the server settle and undo a markerless local status write that the
+    * server proves wrong.
+    *
 diff --git a/src/store/chat/slices/agentRun/actions/__tests__/gateway.test.ts b/src/store/chat/slices/agentRun/actions/__tests__/gateway.test.ts
 index 15c5c99c32..6c67462be9 100644
 --- a/src/store/chat/slices/agentRun/actions/__tests__/gateway.test.ts
