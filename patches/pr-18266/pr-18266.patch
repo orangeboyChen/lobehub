@@ -598,15 +598,9 @@ diff --git a/src/features/Conversation/Messages/CompressedGroup/index.tsx b/src/
 index 45cd86af82b27839b8cd3b720d3fa48f5c0c8e77..f176a104da40f13b5bf59ff497c54fc0df01c707 100644
 --- a/src/features/Conversation/Messages/CompressedGroup/index.tsx
 +++ b/src/features/Conversation/Messages/CompressedGroup/index.tsx
-@@ -74,7 +74,7 @@ const CompressedGroupMessage = memo<CompressedGroupMessageProps>(({ id }) => {
-     });
-   }, [id, cancelCompression, t]);
- 
+@@ -109 +109 @@ const CompressedGroupMessage = memo<CompressedGroupMessageProps>(({ id }) => {
 -  const content = message?.content;
 +  const content = message?.content ?? '';
-   const rawCompressedMessages = (message as UIChatMessage)?.compressedMessages;
- 
-   // Filter out placeholder assistant message (content === '...' without tools)
 diff --git a/src/features/Conversation/Messages/components/PendingRetryTurn.tsx b/src/features/Conversation/Messages/components/PendingRetryTurn.tsx
 index 797a3b6c5f3a6d577484c23bced415d9be56aca2..d75fac9fce3c1e2708898e11bb6b8ffb963d3f8d 100644
 --- a/src/features/Conversation/Messages/components/PendingRetryTurn.tsx
