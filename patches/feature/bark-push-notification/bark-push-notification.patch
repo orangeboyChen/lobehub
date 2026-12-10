@@ -2459,16 +2459,22 @@ index 0000000000..5a439718f1
 +  return push?.items?.[params.category]?.[params.type] !== false;
 +};
 diff --git a/packages/business-server/src/task/notifyScheduledTaskResult.ts b/packages/business-server/src/task/notifyScheduledTaskResult.ts
-index 2ff1aa017d..342e2e99f4 100644
+index 585c2d66d7..79374f6f18 100644
 --- a/packages/business-server/src/task/notifyScheduledTaskResult.ts
 +++ b/packages/business-server/src/task/notifyScheduledTaskResult.ts
-@@ -0,0 +1,5 @@
+@@ -1,3 +1,8 @@
 +import { notifyUser } from '../notification';
 +import { NOTIFICATION_CATEGORY, NOTIFICATION_TYPE } from '../notification/categories';
 +import { renderCopy } from '../notification/copy';
 +import { buildConversationPath, previewText } from '../notification/format';
 +
-@@ -35,0 +41,13 @@ export interface NotifyScheduledTaskFailedParams {
+ import type { TaskAutomationPauseCause } from '@lobechat/types';
+ 
+ export interface NotifyScheduledTaskCompletedParams {
+@@ -38,10 +43,67 @@ export interface NotifyScheduledTaskFailedParams {
+   workspaceId?: string;
+ }
+ 
 +/** Task names are free text — cap them before they land in a push payload. */
 +const jobName = (params: { taskIdentifier: string; taskName?: string }) =>
 +  previewText(params.taskName, params.taskIdentifier, 80);
@@ -2482,7 +2488,8 @@ index 2ff1aa017d..342e2e99f4 100644
 + * which `CompletionLifecycle` does not recall, so an operation never reaches
 + * both slots.
 + */
-@@ -37,2 +55,15 @@ export async function notifyScheduledTaskCompleted(
++
+ export async function notifyScheduledTaskCompleted(
 -  _params: NotifyScheduledTaskCompletedParams,
 -): Promise<void> {}
 +  params: NotifyScheduledTaskCompletedParams,
@@ -2500,13 +2507,13 @@ index 2ff1aa017d..342e2e99f4 100644
 +    workspaceId: params.workspaceId,
 +  });
 +}
-@@ -39,0 +71,5 @@ export async function notifyScheduledTaskCompleted(
+ 
 +/**
 + * A scheduled tick failed. `taskLifecycle` fires this for heartbeat ticks too,
 + * but only once the failure fuse trips and pauses the task — an ordinary
 + * heartbeat failure is expected to be transient and stays silent.
 + */
-@@ -41,2 +77,27 @@ export async function notifyScheduledTaskFailed(
+ export async function notifyScheduledTaskFailed(
 -  _params: NotifyScheduledTaskFailedParams,
 -): Promise<void> {}
 +  params: NotifyScheduledTaskFailedParams,

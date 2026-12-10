@@ -3,7 +3,13 @@ name: Build Patched Docker Image
 on:
   schedule:
     # Every 30 minutes.
-    - cron: '17,47 * * * *'
+    - cron: '19,49 * * * *'
+  push:
+    # Build merged patch changes even if GitHub misses a scheduled run.
+    branches: [patch/patched-docker-release]
+    paths:
+      - '.github/workflows/build-patched-docker.yml'
+      - 'patches/**'
   workflow_dispatch:
     inputs:
       version:
@@ -300,7 +306,8 @@ jobs:
         id: resolve
         env:
           GH_TOKEN: ${{ github.token }}
-          FORCE: ${{ github.event.inputs.force }}
+          # A patch update must replace images that already carry this release tag.
+          FORCE: ${{ github.event_name == 'push' || github.event.inputs.force }}
           INPUT_VERSION: ${{ github.event.inputs.version }}
           INPUT_PUSH_LATEST: ${{ github.event.inputs.push_latest }}
         run: |
@@ -384,7 +391,7 @@ jobs:
           fi
 
           publish_latest_tag=""
-          if [ "${{ github.event_name }}" = "schedule" ] || [ "${INPUT_PUSH_LATEST:-false}" = "true" ]; then
+          if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "push" ] || [ "${INPUT_PUSH_LATEST:-false}" = "true" ]; then
             for tag in "${matrix_tags[@]}"; do
               if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
                 publish_latest_tag="$tag"
