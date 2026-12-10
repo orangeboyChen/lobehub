@@ -256,10 +256,25 @@ index 8693bf8179..f013add9cc 100644
 +          // Terminal run lifecycle. This completion also synchronizes the desktop topic row's
 +          // terminal status; do not defer it until the gateway session disconnects.
 +          // `isCompletedRuntimeEnd` is the clean-vs-not
-@@ -1276,0 +1281 @@ export const createGatewayEventHandler = (
+@@ -1255,7 +1257,8 @@ export const createGatewayEventHandler = (
+             const { requeued } = await runLifecycle.completeRun({
+               ...lifecycleEventBase,
+               status,
+             });
 +            onRunTerminal?.({ succeeded: status === 'completed' });
-@@ -1374,0 +1380 @@ export const createGatewayEventHandler = (
-+            onRunTerminal?.({ succeeded: false });
+             if (status === 'failed') {
+               // The failed row's content is the loading placeholder: announce the error.
+               await runLifecycle.afterRunComplete({
+@@ -1355,8 +1360,9 @@ export const createGatewayEventHandler = (
+           if (runtimeType === 'gateway' && runLifecycle) {
+             await runLifecycle.completeRun(failedEvent);
+           } else {
+             get().completeOperation(operationId);
+           }
++          onRunTerminal?.({ succeeded: false });
+ 
+           // Share visitors must not persist through the owner-scoped
+           // `message.update`: it resolves rows in the CALLER's scope, so the
 diff --git a/src/store/chat/slices/agentRun/actions/transports/gateway/testUtils.ts b/src/store/chat/slices/agentRun/actions/transports/gateway/testUtils.ts
 index d746c2edb4..a590f584f5 100644
 --- a/src/store/chat/slices/agentRun/actions/transports/gateway/testUtils.ts
