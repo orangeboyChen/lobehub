@@ -10,7 +10,7 @@ The upstream image needs a small patch set for iOS viewport behavior, input zoom
 
 ## Active patch set
 
-- Local fixes: `ios-viewport`, `lobehub-skill`, `docker-canvas-native-packages`
+- Local fixes: `ios-viewport`, `lobehub-skill`
   - `market-connector-routing` keeps tool definitions and execution routes paired when Market and Composio use the same connector identifier.
 - Local features:
   - `bark-push-notification`: fill in the OSS notification slots so a self-hosted deployment writes inbox rows and pushes to iOS through Bark. Configure the device with `BARK_KEY` (and `BARK_SERVER_URL` for a self-hosted relay); how a notification presents itself is decided per scenario in code, not by the deployment:

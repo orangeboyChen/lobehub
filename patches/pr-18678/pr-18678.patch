@@ -153,7 +153,7 @@ diff --git a/src/store/chat/slices/agentRun/actions/__tests__/gateway.test.ts b/
 index 15c5c99c32..6c67462be9 100644
 --- a/src/store/chat/slices/agentRun/actions/__tests__/gateway.test.ts
 +++ b/src/store/chat/slices/agentRun/actions/__tests__/gateway.test.ts
-@@ -1022,0 +1023,62 @@ describe('GatewayActionImpl', () => {
+@@ -1052,2 +1052,64 @@
 +    it('retries topic settlement on close when the terminal request fails', async () => {
 +      const { action, connectToGateway, state } = createExecuteTestAction();
 +      state.activeTopicId = 'topic-1';
@@ -216,6 +216,8 @@ index 15c5c99c32..6c67462be9 100644
 +      expect(settle).toHaveBeenLastCalledWith('topic-1', 'server-op-1', 'active');
 +    });
 +
+     const precreatedInterventionResult: ExecAgentResult = {
+       agentId: 'agent-1',
 diff --git a/src/store/chat/slices/agentRun/actions/transports/gateway/gatewayEventHandler/index.terminal.test.ts b/src/store/chat/slices/agentRun/actions/transports/gateway/gatewayEventHandler/index.terminal.test.ts
 index 63efb05bbb..af7f54bb8e 100644
 --- a/src/store/chat/slices/agentRun/actions/transports/gateway/gatewayEventHandler/index.terminal.test.ts
@@ -245,9 +247,11 @@ diff --git a/src/store/chat/slices/agentRun/actions/transports/gateway/gatewayEv
 index 8693bf8179..f013add9cc 100644
 --- a/src/store/chat/slices/agentRun/actions/transports/gateway/gatewayEventHandler/index.ts
 +++ b/src/store/chat/slices/agentRun/actions/transports/gateway/gatewayEventHandler/index.ts
-@@ -301,0 +302,2 @@ export const createGatewayEventHandler = (
+@@ -302,2 +302,4 @@
 +    /** Settle the topic row when the runtime ends, even if the session remains connected. */
 +    onRunTerminal?: (event: { succeeded: boolean }) => void;
+     gatewayOperationId?: string;
+     operationId: string;
 @@ -323 +325 @@ export const createGatewayEventHandler = (
 -  const { context, operationId, runLifecycle } = params;
 +  const { context, onRunTerminal, operationId, runLifecycle } = params;

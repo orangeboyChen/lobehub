@@ -16,23 +16,26 @@ index 8a98e8b757..2cbe7e390d 100644
 +# BARK_USER_ID=
 +
 diff --git a/apps/server/src/services/agentRuntime/CompletionLifecycle/index.ts b/apps/server/src/services/agentRuntime/CompletionLifecycle/index.ts
-index e250a03e02..8628bd06e7 100644
 --- a/apps/server/src/services/agentRuntime/CompletionLifecycle/index.ts
 +++ b/apps/server/src/services/agentRuntime/CompletionLifecycle/index.ts
-@@ -37 +37 @@ import { type CompletionTransition, persistCompletion, settleRunThread } from '.
+@@ -36,3 +36,3 @@
+ import { type CompletionTransition, persistCompletion, settleRunThread } from './persistence';
 -import { recallUserOnCompletion } from './recall';
 +import { recallUserOnCompletion, recallUserOnFailure } from './recall';
-@@ -559,2 +559 @@ export class CompletionLifecycle {
+ import { type OperationStartParams, reportRunMeterEnd, toRunMeterStart } from './runMeter';
+@@ -584,11 +584,18 @@
+       // from creator-facing surfaces.
 -      if (
 -        isSuccessLikeCompletionReason(reason) &&
 +      const isUserFacingRun =
-@@ -563,5 +562,13 @@ export class CompletionLifecycle {
--        !isAgentShareRun(state)
+         runOrigin.lineage?.isSubAgent !== true &&
+         runOrigin.lineage?.orchestrationRole !== 'member' &&
+-        !isVisitorRun(state)
 -      ) {
 -        void this.recallUserOnCompletion(operationId, event, runOrigin).catch((error) =>
 -          log('[%s] Completion notification failed (non-fatal): %O', operationId, error),
 -        );
-+        !isAgentShareRun(state);
++        !isVisitorRun(state);
 +
 +      if (isUserFacingRun) {
 +        if (isSuccessLikeCompletionReason(reason))
@@ -45,6 +48,7 @@ index e250a03e02..8628bd06e7 100644
 +          void recallUserOnFailure(this.deps(), operationId, event, runOrigin).catch((error) =>
 +            log('[%s] Failure notification failed (non-fatal): %O', operationId, error),
 +          );
+       }
 diff --git a/apps/server/src/services/agentRuntime/CompletionLifecycle/recall.ts b/apps/server/src/services/agentRuntime/CompletionLifecycle/recall.ts
 index cafce18875..1691ca9947 100644
 --- a/apps/server/src/services/agentRuntime/CompletionLifecycle/recall.ts
