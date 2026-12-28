@@ -12,6 +12,7 @@
 
 - 本地修复：`ios-viewport`、`lobehub-skill`
   - `market-connector-routing` 确保 Market 和 Composio 使用同一个连接器标识时，工具定义与执行路由来自同一个连接器。
+  - `mcp-legacy-http-hosts` 为指定的远程 Streamable HTTP MCP 服务器启用旧版协商。
 - 本地功能：
   - `bark-push-notification`：补齐 OSS 的通知槽，让自托管部署写入 inbox 记录并通过 Bark 推送到 iOS。设备侧用 `BARK_KEY` 配置（自建 relay 再配 `BARK_SERVER_URL`）；通知长什么样由代码按场景决定，不是部署开关：
     - agent 头像作为通知图标、agent 名字作为折叠分组，同一个 agent 的推送会叠在一起
@@ -23,6 +24,16 @@
   - [#18239](https://github.com/lobehub/lobehub/pull/18239)：在 SPA 侧边栏显示没有会话的 Agent
   - [#18449](https://github.com/lobehub/lobehub/pull/18449)：让群组 Supervisor 使用群组头像
   - [#18678](https://github.com/lobehub/lobehub/pull/18678)：Gateway 运行终态到达时同步桌面端 Topic 行状态
+
+## 远程 MCP 旧版协商
+
+如果远程 Streamable HTTP MCP 服务器的 `server/discover` 探测失败，且支持
+`initialize`，可在 LobeHub 服务端设置
+`MCP_LEGACY_HTTP_HOSTS=mcp.example.com,tools.example.org` 后重启服务。
+变量接受逗号分隔的主机名，忽略大小写和首尾空格。请填写主机名本身，子域名须单独列出。
+
+名单默认为空。LobeHub 与名单中的主机建立连接时，读取工具清单和执行工具均使用旧版握手。
+HTTP 认证和 SSRF 检查仍然生效。
 
 ## 触发
 

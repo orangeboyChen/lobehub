@@ -8,3 +8,4 @@ patches/bug/react-pdf-types-override.patch
 patches/pr-16609/pr-16609.patch
 patches/feature/bark-push-notification/bark-push-notification.patch
 patches/feature/bark-push-notification/bark-completion-read-grace.patch
+patches/bug/mcp-legacy-http-hosts.patch
