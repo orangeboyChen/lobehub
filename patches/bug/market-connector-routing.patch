@@ -1,0 +1,119 @@
+diff --git a/apps/server/src/services/aiAgent/pipeline/toolDiscovery/index.ts b/apps/server/src/services/aiAgent/pipeline/toolDiscovery/index.ts
+--- a/apps/server/src/services/aiAgent/pipeline/toolDiscovery/index.ts
++++ b/apps/server/src/services/aiAgent/pipeline/toolDiscovery/index.ts
+@@ -671,7 +671,12 @@
+               !disabledPluginIdSet.has(manifestBaseIdentifier(m)),
+           );
+     const activeLobehubSkillManifests = dropDisabledManifests(lobehubSkillManifests);
+-    const activeComposioManifests = dropDisabledManifests(composioManifests);
++    // The catalog assigns shared identifiers to Market. Pick the same owner
++    // before building both the model's tool list and the execution source map.
++    const marketIdentifiers = new Set(activeLobehubSkillManifests.map((m) => m.identifier));
++    const activeComposioManifests = dropDisabledManifests(composioManifests).filter(
++      (m) => !marketIdentifiers.has(m.identifier),
++    );
+     const activeConnectorManifests = dropDisabledManifests(connectorManifests);
+     const activeDiscoverableConnectorManifests = dropDisabledManifests(
+       discoverableConnectorManifests,
+diff --git a/apps/server/src/services/aiAgent/pipeline/toolDiscovery/index.branches.test.ts b/apps/server/src/services/aiAgent/pipeline/toolDiscovery/index.branches.test.ts
+--- a/apps/server/src/services/aiAgent/pipeline/toolDiscovery/index.branches.test.ts
++++ b/apps/server/src/services/aiAgent/pipeline/toolDiscovery/index.branches.test.ts
+@@ -134,11 +134,11 @@
+   };
+ });
+ 
+-const skillManifest = (identifier: string) => ({
+-  api: [
+-    {
+-      description: `${identifier} api`,
+-      name: 'doThing',
++const skillManifest = (identifier: string, apiName = 'doThing') => ({
++  api: [
++    {
++      description: `${identifier} api`,
++      name: apiName,
+       parameters: { properties: {}, type: 'object' },
+     },
+   ],
+@@ -370,6 +370,30 @@
+     }
+   });
+ 
++  it.each(['market', 'composio'] as const)(
++    'uses the %s Notion tool schema and routes to the same provider',
++    async (provider) => {
++      const market = skillManifest('notion', 'notion-search');
++      const composio = skillManifest('notion', 'NOTION_SEARCH_NOTION_PAGE');
++      const selected = provider === 'market' ? market : composio;
++      const result = await run({
++        agentConfig: { chatConfig: { toolMode: 'custom' } },
++        autoSkillIds: ['notion'],
++        composioManifests: [composio],
++        lobehubSkillManifests: provider === 'market' ? [market] : [],
++      }).promise;
++
++      expect(
++        lastEngineOptions().additionalManifests.filter((m: any) => m.identifier === 'notion'),
++      ).toEqual([selected]);
++      expect(result.tools?.map((tool) => tool.function.name)).toContain(
++        `notion____${selected.api[0].name}`,
++      );
++      expect(result.toolManifestMap.notion.api).toEqual(selected.api);
++      expect(result.toolSourceMap.notion).toBe(provider === 'market' ? 'lobehubSkill' : 'composio');
++    },
++  );
++
+   it('lets a connector that is on be discovered without invoking it up front', async () => {
+     const result = await run({
+       ...sources,
+diff --git a/packages/mecha/src/toolSet/discoveryPool.ts b/packages/mecha/src/toolSet/discoveryPool.ts
+--- a/packages/mecha/src/toolSet/discoveryPool.ts
++++ b/packages/mecha/src/toolSet/discoveryPool.ts
+@@ -245,9 +245,15 @@
+   // Connector families, with the source the runtime executes them through.
+   const ingestFamily = (manifests: readonly LobeToolManifest[], source: ToolSource) => {
+     for (const manifest of manifests) {
+-      if (!isManifestIngestAllowed(manifest.identifier, manifestBaseIdentifier(manifest))) continue;
+-      if (!manifestMap[manifest.identifier]) manifestMap[manifest.identifier] = manifest;
+-      sourceMap[manifest.identifier] = source;
++      const { identifier } = manifest;
++      if (!isManifestIngestAllowed(identifier, manifestBaseIdentifier(manifest))) continue;
++
++      // A later family cannot relabel a manifest already selected for this identifier.
++      const selected = manifestMap[identifier];
++      if (selected && selected !== manifest) continue;
++
++      manifestMap[identifier] = manifest;
++      sourceMap[identifier] ??= source;
+     }
+   };
+   ingestFamily(request.lobehubSkills ?? [], 'lobehubSkill');
+diff --git a/packages/mecha/src/toolSet/discoveryPool.test.ts b/packages/mecha/src/toolSet/discoveryPool.test.ts
+--- a/packages/mecha/src/toolSet/discoveryPool.test.ts
++++ b/packages/mecha/src/toolSet/discoveryPool.test.ts
+@@ -236,6 +236,25 @@
+     expect(pool.manifestMap.gmail).toBeDefined();
+   });
+ 
++  it.each(['unseeded', 'market', 'composio'] as const)(
++    'keeps a duplicate tool manifest and its source together in the %s pool',
++    (seed) => {
++      const market = manifest('notion', { api: [{ name: 'notion-search' }] });
++      const composio = manifest('notion', { api: [{ name: 'NOTION_SEARCH_NOTION_PAGE' }] });
++      const selected = seed === 'composio' ? composio : market;
++      const pool = resolveDiscoveryPool(
++        request({
++          composio: [composio],
++          enabledManifests: seed === 'unseeded' ? new Map() : new Map([['notion', selected]]),
++          lobehubSkills: [market],
++        }),
++      );
++
++      expect(pool.manifestMap.notion).toBe(selected);
++      expect(pool.sourceMap.notion).toBe(seed === 'composio' ? 'composio' : 'lobehubSkill');
++    },
++  );
++
+   describe('installed-but-not-pinned plugins', () => {
+     // `auto` in the agent's three-state plugin config: installed at the user
+     // level, absent from `agent.plugins`, not disabled. The client runtime
