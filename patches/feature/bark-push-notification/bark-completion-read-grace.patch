@@ -1,0 +1,396 @@
+diff --git a/apps/server/src/modules/Redis/keys.ts b/apps/server/src/modules/Redis/keys.ts
+index e04db71..99505e3 100644
+--- a/apps/server/src/modules/Redis/keys.ts
++++ b/apps/server/src/modules/Redis/keys.ts
+@@ -242,6 +242,8 @@ export const RedisKeys = {
+    * Run lease scope — see {@link RedisKeyNamespace.AGENT_RUN}.
+    */
+   agentRun: {
++    barkReadReceipt: (scope: readonly [string, string, string, string]): string =>
++      `bark_read:v1:${scope.map(encodeURIComponent).join(':')}`,
+     managedCredentialCommand: (digest: string): string => `managed_credential_command:v2:${digest}`,
+     managedCredentialRun: (digest: string): string => `managed_credential_run:v1:${digest}`,
+     ownCredentialRun: (digest: string): string => `own_credential_run:v1:${digest}`,
+diff --git a/apps/server/src/routers/lambda/topic/update.ts b/apps/server/src/routers/lambda/topic/update.ts
+index 6b02c59..ef9c09c 100644
+--- a/apps/server/src/routers/lambda/topic/update.ts
++++ b/apps/server/src/routers/lambda/topic/update.ts
+@@ -11,6 +11,7 @@ import { withScopedPermission } from '@/business/server/trpc-middlewares/rbacPer
+ import { TopicRepository } from '@/database/repositories/topic';
+ import { router } from '@/libs/trpc/lambda';
+ import { GoalTopicHandoffService } from '@/server/services/goal/topicHandoff';
++import { recordAgentCompletionRead } from '@/server/services/notification/completionReadReceipt';
+ import { TopicArchiveService } from '@/server/services/topicArchive';
+
+ import { assertWorkspaceRowManageable } from '../_helpers/assertWorkspaceRowManageable';
+@@ -90,7 +91,17 @@ export const updateRouter = router({
+       await assertCanUseTopicTargets(guardCtx(ctx), [input.id]);
+       await assertCreatorTopicTargets(guardCtx(ctx), [input.id]);
+       const [cleared] = await ctx.topicModel.markRead(input.id);
+-      return cleared ?? null;
++      if (!cleared) return null;
++      if (cleared.operationId) {
++        await recordAgentCompletionRead({
++          operationId: cleared.operationId,
++          topicId: input.id,
++          userId: ctx.userId,
++          workspaceId: ctx.workspaceId,
++        });
++      }
++
++      return { id: cleared.id, status: cleared.status };
+     }),
+   /**
+    * Switch the topic's pinned model and its effort pin atomically — see
+@@ -229,8 +240,23 @@ export const updateRouter = router({
+       // Client-reported end: never clear the marker of a run the server is still
+       // driving (an early / mirrored terminal event would otherwise drop the
+       // supervisor's topic reservation mid group turn).
+-      return ctx.topicModel.settleRunningOperation(input.id, input.operationId, input.status, {
+-        rejectInFlightOperation: true,
+-      });
++      const settled = await ctx.topicModel.settleRunningOperation(
++        input.id,
++        input.operationId,
++        input.status,
++        { rejectInFlightOperation: true },
++      );
++
++      // The existing active correction proves this exact terminal run went from unread to active.
++      if (settled.status === 'corrected') {
++        await recordAgentCompletionRead({
++          operationId: input.operationId,
++          topicId: input.id,
++          userId: ctx.userId,
++          workspaceId: ctx.workspaceId,
++        });
++      }
++
++      return settled;
+     }),
+ });
+diff --git a/apps/server/src/services/notification/__tests__/completionReadReceipt.test.ts b/apps/server/src/services/notification/__tests__/completionReadReceipt.test.ts
+new file mode 100644
+index 0000000..cd26ecf
+--- /dev/null
++++ b/apps/server/src/services/notification/__tests__/completionReadReceipt.test.ts
+@@ -0,0 +1,79 @@
++// @vitest-environment node
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++import { getRedisServiceClient } from '@/server/services/redis/client';
++
++import { recordAgentCompletionRead, waitForAgentCompletionRead } from '../completionReadReceipt';
++
++vi.mock('@/server/services/redis/client', () => ({
++  getRedisServiceClient: vi.fn(),
++}));
++
++const scope = {
++  operationId: 'op-1',
++  topicId: 'topic-1',
++  userId: 'u1',
++  workspaceId: 'w1',
++};
++
++describe('Bark completion read grace period', () => {
++  const receipts = new Map<string, string>();
++  const redis = {
++    get: vi.fn(async (key: string) => receipts.get(key) ?? null),
++    set: vi.fn(async (key: string, value: string) => {
++      receipts.set(key, value);
++      return 'OK';
++    }),
++  };
++
++  beforeEach(() => {
++    vi.useFakeTimers();
++    vi.clearAllMocks();
++    receipts.clear();
++    vi.mocked(getRedisServiceClient).mockResolvedValue(
++      redis as unknown as Awaited<ReturnType<typeof getRedisServiceClient>>,
++    );
++  });
++
++  afterEach(() => {
++    vi.useRealTimers();
++  });
++
++  it('waits four seconds and accepts the same operation read during the wait', async () => {
++    const pending = waitForAgentCompletionRead(scope);
++    await vi.advanceTimersByTimeAsync(1000);
++    await recordAgentCompletionRead(scope);
++    await vi.advanceTimersByTimeAsync(2999);
++    expect(redis.get).not.toHaveBeenCalled();
++    expect(redis.set).toHaveBeenCalledWith(expect.any(String), '1', { px: 30_000 });
++
++    await vi.advanceTimersByTimeAsync(1);
++    await expect(pending).resolves.toBe(true);
++  });
++
++  it.each([
++    { operationId: 'op-2' },
++    { topicId: 'topic-2' },
++    { userId: 'u2' },
++    { workspaceId: 'w2' },
++  ])('does not match a receipt with a different scope: %o', async (other) => {
++    const pending = waitForAgentCompletionRead(scope);
++    await recordAgentCompletionRead({ ...scope, ...other });
++    await vi.advanceTimersByTimeAsync(4000);
++    await expect(pending).resolves.toBe(false);
++  });
++
++  it('allows the push when Redis is unavailable', async () => {
++    vi.mocked(getRedisServiceClient).mockResolvedValue(null);
++    const pending = waitForAgentCompletionRead(scope);
++    await vi.advanceTimersByTimeAsync(4000);
++    await expect(pending).resolves.toBe(false);
++  });
++
++  it('allows the push when the receipt lookup fails', async () => {
++    redis.get.mockRejectedValueOnce(new Error('Redis unavailable'));
++    const pending = waitForAgentCompletionRead(scope);
++    await vi.advanceTimersByTimeAsync(4000);
++    await expect(pending).resolves.toBe(false);
++  });
++});
+diff --git a/apps/server/src/services/notification/__tests__/notifyUser.test.ts b/apps/server/src/services/notification/__tests__/notifyUser.test.ts
+index 39d3f7c..447bdd8 100644
+--- a/apps/server/src/services/notification/__tests__/notifyUser.test.ts
++++ b/apps/server/src/services/notification/__tests__/notifyUser.test.ts
+@@ -11,6 +11,7 @@ const {
+   mockGetPreference,
+   mockGetUserSettings,
+   mockGetServerDB,
++  mockWaitForAgentCompletionRead,
+ } = vi.hoisted(() => ({
+   mockAppUrl: { value: undefined as string | undefined },
+   mockCreate: vi.fn(),
+@@ -19,6 +20,7 @@ const {
+   mockGetPreference: vi.fn(),
+   mockGetServerDB: vi.fn(),
+   mockGetUserSettings: vi.fn(),
++  mockWaitForAgentCompletionRead: vi.fn(),
+ }));
+
+ vi.mock('@/envs/app', () => ({ getAppConfig: () => ({ APP_URL: mockAppUrl.value }) }));
+@@ -49,6 +51,10 @@ vi.mock('@/database/models/workspaceUserSettings', () => ({
+   }),
+ }));
+
++vi.mock('@/server/services/notification/completionReadReceipt', () => ({
++  waitForAgentCompletionRead: mockWaitForAgentCompletionRead,
++}));
++
+ const load = () => import('@/business/server/notification/index');
+
+ const BARK_ENV_KEYS = ['BARK_KEY', 'BARK_SERVER_URL', 'BARK_USER_ID'];
+@@ -80,6 +86,7 @@ describe('notifyUser', () => {
+     mockGetAgentAvatarsByIds.mockResolvedValue([]);
+     mockCreate.mockResolvedValue({ id: 'n1' });
+     mockCreateDelivery.mockResolvedValue({ id: 'd1' });
++    mockWaitForAgentCompletionRead.mockResolvedValue(false);
+     vi.spyOn(console, 'error').mockImplementation(() => {});
+     vi.spyOn(console, 'warn').mockImplementation(() => {});
+   });
+@@ -89,6 +96,25 @@ describe('notifyUser', () => {
+     vi.restoreAllMocks();
+   });
+
++  it.each([true, false])('keeps the inbox row when the Bark read receipt is %s', async (read) => {
++    process.env.BARK_KEY = 'test-key';
++    const fetchMock = vi.fn().mockResolvedValue(okResponse());
++    vi.stubGlobal('fetch', fetchMock);
++    mockWaitForAgentCompletionRead.mockResolvedValue(read);
++    const { notifyUser } = await load();
++    const completionReadReceipt = { operationId: 'op-1', topicId: 'topic-1' };
++
++    await notifyUser(baseParams, { completionReadReceipt });
++
++    expect(mockCreate).toHaveBeenCalledOnce();
++    expect(mockWaitForAgentCompletionRead).toHaveBeenCalledWith({
++      ...completionReadReceipt,
++      userId: baseParams.userId,
++      workspaceId: undefined,
++    });
++    expect(fetchMock).toHaveBeenCalledTimes(read ? 0 : 1);
++  });
++
+   it('persists the inbox row even when push is unconfigured', async () => {
+     const { notifyUser } = await load();
+
+@@ -286,6 +312,7 @@ describe('notifyUser push presentation', () => {
+     mockGetAgentAvatarsByIds.mockResolvedValue([]);
+     mockCreate.mockResolvedValue({ id: 'n1' });
+     mockCreateDelivery.mockResolvedValue({ id: 'd1' });
++    mockWaitForAgentCompletionRead.mockResolvedValue(false);
+     vi.spyOn(console, 'error').mockImplementation(() => {});
+     vi.spyOn(console, 'warn').mockImplementation(() => {});
+   });
+diff --git a/apps/server/src/services/notification/__tests__/slots.test.ts b/apps/server/src/services/notification/__tests__/slots.test.ts
+index 35cea9a..00504ea 100644
+--- a/apps/server/src/services/notification/__tests__/slots.test.ts
++++ b/apps/server/src/services/notification/__tests__/slots.test.ts
+@@ -45,6 +45,9 @@ describe('notifyAgentRunCompleted', () => {
+       type: 'agent_run_completed',
+       userId: 'u1',
+     });
++    expect(lastCall()[1]).toEqual({
++      completionReadReceipt: { operationId: 'op-1', topicId: 't1' },
++    });
+   });
+
+   it('falls back to the title when the run produced no text', async () => {
+diff --git a/apps/server/src/services/notification/completionReadReceipt.ts b/apps/server/src/services/notification/completionReadReceipt.ts
+new file mode 100644
+index 0000000..60f01d5
+--- /dev/null
++++ b/apps/server/src/services/notification/completionReadReceipt.ts
+@@ -0,0 +1,38 @@
++import { RedisKeys } from '@/server/modules/Redis/keys';
++import { getRedisServiceClient } from '@/server/services/redis/client';
++
++const READ_GRACE_MS = 4000;
++const RECEIPT_TTL_MS = 30_000;
++
++interface CompletionReadScope {
++  operationId: string;
++  topicId: string;
++  userId: string;
++  workspaceId?: string | null;
++}
++
++const receiptKey = ({ operationId, topicId, userId, workspaceId }: CompletionReadScope) =>
++  RedisKeys.agentRun.barkReadReceipt([userId, workspaceId ?? '', topicId, operationId]);
++
++/** Record only after a client successfully clears the unread marker for this run. */
++export const recordAgentCompletionRead = async (scope: CompletionReadScope): Promise<void> => {
++  try {
++    const redis = await getRedisServiceClient('agentRun');
++    await redis?.set(receiptKey(scope), '1', { px: RECEIPT_TTL_MS });
++  } catch {
++    // A missed receipt can cause an extra push. It must not break marking a topic read.
++  }
++};
++
++/** Wait only on the Bark delivery path, after the inbox record was persisted. */
++export const waitForAgentCompletionRead = async (scope: CompletionReadScope): Promise<boolean> => {
++  try {
++    const [, redis] = await Promise.all([
++      new Promise<void>((resolve) => setTimeout(resolve, READ_GRACE_MS)),
++      getRedisServiceClient('agentRun').catch(() => null),
++    ]);
++    return (await redis?.get(receiptKey(scope))) === '1';
++  } catch {
++    return false;
++  }
++};
+diff --git a/packages/business-server/src/agent-run/notifyAgentRunCompleted.ts b/packages/business-server/src/agent-run/notifyAgentRunCompleted.ts
+index 5c0cb69..f0208b4 100644
+--- a/packages/business-server/src/agent-run/notifyAgentRunCompleted.ts
++++ b/packages/business-server/src/agent-run/notifyAgentRunCompleted.ts
+@@ -28,11 +28,8 @@ export interface NotifyAgentRunCompletedParams {
+  * `notifyScheduledTaskCompleted` instead. The two slots therefore never fire
+  * for the same operation.
+  *
+- * Every completion pushes, however short the run was. An earlier revision held
+- * back runs under 30s on the theory that the user was still watching the screen,
+- * but a short reply is the common case, so the feature looked dead — and the
+- * only trace was a debug log. Muting a scenario is the user's own switch in the
+- * notification settings, not the server's guess about elapsed time.
++ * A completion with a topic gives its existing read acknowledgement a short
++ * head start over the push. The inbox row is created immediately.
+  */
+ export async function notifyAgentRunCompleted(
+   params: NotifyAgentRunCompletedParams,
+@@ -40,16 +37,21 @@ export async function notifyAgentRunCompleted(
+   const title = renderCopy('agent_run_completed_title');
+   const preview = previewText(params.lastAssistantContent, title);
+
+-  await notifyUser({
+-    actionUrl: buildConversationPath({ agentId: params.agentId, topicId: params.topicId }),
+-    category: NOTIFICATION_CATEGORY.agent,
+-    content: renderCopy('agent_run_completed', { preview }),
+-    // Keyed by operation so a lifecycle retry cannot push the same reply twice.
+-    dedupeKey: `agent_run_completed:${params.operationId}`,
+-    metadata: params.agentId ? { agent: { id: params.agentId } } : undefined,
+-    title,
+-    type: NOTIFICATION_TYPE.agentRunCompleted,
+-    userId: params.userId,
+-    workspaceId: params.workspaceId,
+-  });
++  await notifyUser(
++    {
++      actionUrl: buildConversationPath({ agentId: params.agentId, topicId: params.topicId }),
++      category: NOTIFICATION_CATEGORY.agent,
++      content: renderCopy('agent_run_completed', { preview }),
++      // Keyed by operation so a lifecycle retry cannot push the same reply twice.
++      dedupeKey: `agent_run_completed:${params.operationId}`,
++      metadata: params.agentId ? { agent: { id: params.agentId } } : undefined,
++      title,
++      type: NOTIFICATION_TYPE.agentRunCompleted,
++      userId: params.userId,
++      workspaceId: params.workspaceId,
++    },
++    params.topicId
++      ? { completionReadReceipt: { operationId: params.operationId, topicId: params.topicId } }
++      : undefined,
++  );
+ }
+diff --git a/packages/business-server/src/notification/index.ts b/packages/business-server/src/notification/index.ts
+index 16cda61..ed1eee5 100644
+--- a/packages/business-server/src/notification/index.ts
++++ b/packages/business-server/src/notification/index.ts
+@@ -3,6 +3,7 @@ import debug from 'debug';
+
+ import { getServerDB } from '@/database/core/db-adaptor';
+ import { NotificationModel } from '@/database/models/notification';
++import { waitForAgentCompletionRead } from '@/server/services/notification/completionReadReceipt';
+
+ import { resolveAgentPushMeta } from './agentMeta';
+ import { isBarkConfigured, isBarkRecipient, sendBarkNotification } from './bark';
+@@ -49,6 +50,8 @@ export interface NotifyUserParams {
+ }
+
+ export interface NotifyUserOptions {
++  /** Only successful conversation completions have an operation-scoped read grace period. */
++  completionReadReceipt?: { operationId: string; topicId: string };
+   /**
+    * Re-throw a failure to persist the inbox row instead of swallowing it.
+    *
+@@ -107,6 +110,18 @@ export const notifyUser = async (
+       return;
+     }
+
++    if (
++      options.completionReadReceipt &&
++      (await waitForAgentCompletionRead({
++        ...options.completionReadReceipt,
++        userId: params.userId,
++        workspaceId: params.workspaceId,
++      }))
++    ) {
++      log('Bark skipped: completion already acknowledged by its recipient');
++      return;
++    }
++
+     // The inbox row stores only `metadata.agent.id` and lets a client resolve
+     // the avatar from its live store. A push has no client, so the id is
+     // resolved here: Bark needs a real image URL for the icon, and the agent's
+diff --git a/packages/database/src/models/topic/update.ts b/packages/database/src/models/topic/update.ts
+index 734bec8..14671fb 100644
+--- a/packages/database/src/models/topic/update.ts
++++ b/packages/database/src/models/topic/update.ts
+@@ -194,7 +194,11 @@ export const markRead = async (ctx: TopicModelContext, id: string) => {
+     .update(topics)
+     .set({ status: 'active', updatedAt: new Date() })
+     .where(and(eq(topics.id, id), eq(topics.status, 'unread'), ctx.ownership()))
+-    .returning({ id: topics.id, status: topics.status });
++    .returning({
++      id: topics.id,
++      operationId: sql<string | null>`${topics.metadata} ->> 'lastSettledOperationId'`,
++      status: topics.status,
++    });
+ };
+
+ /**
