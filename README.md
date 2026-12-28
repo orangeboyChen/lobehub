@@ -17,6 +17,7 @@ The upstream image needs a small patch set for iOS viewport behavior, input zoom
     - the agent's avatar becomes the notification icon and its name the collapse group, so one agent's pushes stack together
     - a parked human approval arrives as `critical` and keeps ringing, a failed scheduled tick as `timeSensitive`, a fuse-stopped task as `critical`, and a finished generation as `passive`
     - set `BARK_USER_ID` unless the instance really is single-user — without it every account's notifications land on the configured phone
+  - `bark-completion-read-grace`: wait four seconds before sending a conversation completion to Bark. Skip the push if the existing client acknowledged the same run; the inbox entry is still created immediately.
 - Upstream PRs:
   - [#16609](https://github.com/lobehub/lobehub/pull/16609): make the connector detail header responsive
   - [#18239](https://github.com/lobehub/lobehub/pull/18239): show agents without sessions in the SPA sidebar
