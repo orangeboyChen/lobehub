@@ -10,7 +10,8 @@
 
 ## 当前 patch 清单
 
-- 本地修复：`ios-viewport`、`lobehub-skill`、`docker-canvas-native-packages`
+- 本地修复：`ios-viewport`、`lobehub-skill`
+  - `market-connector-routing` 确保 Market 和 Composio 使用同一个连接器标识时，工具定义与执行路由来自同一个连接器。
 - 本地功能：
   - `bark-push-notification`：补齐 OSS 的通知槽，让自托管部署写入 inbox 记录并通过 Bark 推送到 iOS。设备侧用 `BARK_KEY` 配置（自建 relay 再配 `BARK_SERVER_URL`）；通知长什么样由代码按场景决定，不是部署开关：
     - agent 头像作为通知图标、agent 名字作为折叠分组，同一个 agent 的推送会叠在一起
