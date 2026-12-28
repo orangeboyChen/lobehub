@@ -1,0 +1,164 @@
+diff --git a/apps/server/src/services/mcp/index.negotiation.test.ts b/apps/server/src/services/mcp/index.negotiation.test.ts
+new file mode 100644
+index 0000000000..dd4702bef0
+--- /dev/null
++++ b/apps/server/src/services/mcp/index.negotiation.test.ts
+@@ -0,0 +1,100 @@
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++import { startNegotiationServers } from '@/libs/mcp/__tests__/fixtures/negotiationServers';
++
++import { MCPService } from './index';
++
++const owner = { userId: 'negotiation-test' };
++const name = 'negotiation-fixture';
++const auth = { token: 'fixture-connector-token', type: 'bearer' as const };
++
++describe('server HTTP MCP legacy negotiation', () => {
++  let servers: Awaited<ReturnType<typeof startNegotiationServers>>;
++  let service: MCPService;
++
++  const getManifest = (path: string) =>
++    service.getStreamableMcpServerManifest(name, servers.url + path, undefined, auth, undefined, {
++      owner,
++    });
++
++  beforeEach(async () => {
++    servers = await startNegotiationServers();
++    service = new MCPService();
++    vi.stubEnv('MCP_LEGACY_HTTP_HOSTS', undefined);
++    vi.stubEnv('SSRF_ALLOW_PRIVATE_IP_ADDRESS', undefined);
++    vi.stubEnv('SSRF_ALLOW_IP_ADDRESS_LIST', '127.0.0.1');
++  });
++
++  afterEach(async () => {
++    try {
++      await servers.close();
++    } finally {
++      vi.unstubAllEnvs();
++    }
++  });
++
++  it.each([
++    { label: 'the list is unset', list: undefined },
++    { label: 'the list is empty', list: '' },
++    { label: 'only a parent suffix is listed', list: '0.0.1' },
++    { label: 'only a longer hostname is listed', list: '127.0.0.1.example.com' },
++    { label: 'only a host with a port is listed', list: '127.0.0.1:443' },
++  ])('keeps the modern probe when $label', async ({ list }) => {
++    vi.stubEnv('MCP_LEGACY_HTTP_HOSTS', list);
++    await expect(getManifest('/legacy-probe-500')).rejects.toMatchObject({
++      code: 'SERVICE_UNAVAILABLE',
++      message: expect.stringContaining('HTTP 500'),
++    });
++    expect(servers.requests.map(({ method }) => method)).toEqual(['server/discover']);
++  });
++
++  it('lists the manifest and calls a tool through separate legacy sessions', async () => {
++    vi.stubEnv('MCP_LEGACY_HTTP_HOSTS', 'other.example.com, 127.0.0.1 ,');
++    const path = '/legacy-probe-500';
++    await expect(getManifest(path)).resolves.toMatchObject({
++      api: expect.arrayContaining([expect.objectContaining({ name: 'echo' })]),
++    });
++    await expect(
++      service.callTool({
++        argsStr: '{}',
++        clientParams: { auth, name, type: 'http', url: servers.url + path },
++        owner,
++        toolName: 'echo',
++      }),
++    ).resolves.toMatchObject({ content: 'MCP negotiation tool succeeded', success: true });
++
++    expect(servers.requests.map(({ method }) => method)).toEqual([
++      'initialize',
++      'notifications/initialized',
++      'tools/list',
++      'initialize',
++      'notifications/initialized',
++      'tools/call',
++    ]);
++    expect(servers.requests.map(({ authorization }) => authorization)).toEqual(
++      Array(6).fill('Bearer fixture-connector-token'),
++    );
++    expect(servers.requests[2].session).toEqual(expect.any(String));
++    expect(servers.requests[5].session).toEqual(expect.any(String));
++    expect(servers.requests[2].session).not.toBe(servers.requests[5].session);
++  });
++
++  it.each([401, 403])('surfaces HTTP %s from legacy initialization', async (status) => {
++    vi.stubEnv('MCP_LEGACY_HTTP_HOSTS', '127.0.0.1');
++    await expect(getManifest(`/${status}`)).rejects.toMatchObject({
++      cause: { data: { type: 'AUTHORIZATION_ERROR' } },
++      code: 'FORBIDDEN',
++    });
++    expect(servers.requests.map(({ method }) => method)).toEqual(['initialize']);
++  });
++
++  it('still refuses an address blocked by SSRF policy', async () => {
++    vi.stubEnv('MCP_LEGACY_HTTP_HOSTS', '127.0.0.1');
++    vi.stubEnv('SSRF_ALLOW_IP_ADDRESS_LIST', undefined);
++    await expect(getManifest('/legacy-probe-500')).rejects.toMatchObject({
++      cause: { data: { type: 'SSRF_BLOCKED' } },
++      code: 'BAD_REQUEST',
++    });
++    expect(servers.requests).toEqual([]);
++  });
++});
+diff --git a/src/libs/mcp/__tests__/fixtures/negotiationServers.ts b/src/libs/mcp/__tests__/fixtures/negotiationServers.ts
+index e7fa6aaef6..542aa3670a 100644
+--- a/src/libs/mcp/__tests__/fixtures/negotiationServers.ts
++++ b/src/libs/mcp/__tests__/fixtures/negotiationServers.ts
+@@ -69,7 +69,9 @@ export async function startNegotiationServers(port = 0) {
+         response = new Response('fixture rejection', { status: Number(path.slice(1)) });
+       } else if (path === '/timeout') {
+         response = new Response(null, { status: 202 });
+-      } else if (path === '/legacy') {
++      } else if (path === '/legacy-probe-500' && entry.method === 'server/discover') {
++        response = new Response('unsupported probe', { status: 500 });
++      } else if (path === '/legacy' || path === '/legacy-probe-500') {
+         const existing = sessions.get(request.headers.get('mcp-session-id') ?? '');
+         const session = existing ?? {
+           server: makeServer(),
+diff --git a/src/libs/mcp/client.ts b/src/libs/mcp/client.ts
+index b5ea9a2a66..c68a4e9987 100644
+--- a/src/libs/mcp/client.ts
++++ b/src/libs/mcp/client.ts
+@@ -65,6 +65,17 @@ const MCP_TOOL_TIMEOUT = getMcpToolTimeoutMs();
+ // How long a failed tool listing counts as "no views" before the next result lists again
+ const UI_RESOURCE_LIST_RETRY_MS = 60_000;
+
++/** Self-hosted servers can opt known legacy HTTP peers out of the modern probe. */
++const shouldUseLegacyHttp = (url: string) => {
++  const configuredHosts = process.env.MCP_LEGACY_HTTP_HOSTS;
++  if (!configuredHosts) return false;
++
++  const hostname = new URL(url).hostname.toLowerCase();
++  return (
++    !!hostname && configuredHosts.split(',').some((host) => host.trim().toLowerCase() === hostname)
++  );
++};
++
+ /**
+  * A request the SSRF policy refused is a configuration error, never a transient
+  * or empty result: surface it as the structured `SSRF_BLOCKED` error.
+@@ -245,6 +256,9 @@ export class MCPClient {
+     this.mcpApps = mcpApps;
+     this.params = params;
+     this.mcpEvents = mcpEvents;
++    // Stdio stays legacy: auto would spawn a sibling probe process and can
++    // wait the entire probe timeout on servers that ignore unknown requests.
++    const useLegacy = params.type !== 'http' || shouldUseLegacyHttp(params.url);
+     this.mcp = new McpProtocolClient(
+       { name: 'lobehub-mcp-client', version: '1.0.0' },
+       {
+@@ -258,9 +272,7 @@ export class MCPClient {
+               },
+             }
+           : {}),
+-        // Stdio stays legacy: auto would spawn a sibling probe process and can
+-        // wait the entire probe timeout on servers that ignore unknown requests.
+-        versionNegotiation: { mode: params.type === 'http' ? 'auto' : 'legacy' },
++        versionNegotiation: { mode: useLegacy ? 'legacy' : 'auto' },
+         // Elicitation is hosted explicitly; sampling and roots remain disabled.
+         inputRequired: { autoFulfill: false },
+       },

@@ -12,6 +12,7 @@ The upstream image needs a small patch set for iOS viewport behavior, input zoom
 
 - Local fixes: `ios-viewport`, `lobehub-skill`
   - `market-connector-routing` keeps tool definitions and execution routes paired when Market and Composio use the same connector identifier.
+  - `mcp-legacy-http-hosts` enables legacy negotiation for selected remote Streamable HTTP MCP servers.
 - Local features:
   - `bark-push-notification`: fill in the OSS notification slots so a self-hosted deployment writes inbox rows and pushes to iOS through Bark. Configure the device with `BARK_KEY` (and `BARK_SERVER_URL` for a self-hosted relay); how a notification presents itself is decided per scenario in code, not by the deployment:
     - the agent's avatar becomes the notification icon and its name the collapse group, so one agent's pushes stack together
@@ -23,6 +24,18 @@ The upstream image needs a small patch set for iOS viewport behavior, input zoom
   - [#18239](https://github.com/lobehub/lobehub/pull/18239): show agents without sessions in the SPA sidebar
   - [#18449](https://github.com/lobehub/lobehub/pull/18449): use group avatars for supervisor surfaces
   - [#18678](https://github.com/lobehub/lobehub/pull/18678): synchronize desktop topic rows when Gateway runtime terminal events arrive
+
+## Legacy negotiation for remote MCP
+
+If a remote Streamable HTTP MCP server returns an error to `server/discover` and
+responds to `initialize`, set `MCP_LEGACY_HTTP_HOSTS=mcp.example.com,tools.example.org` in the
+LobeHub server environment and restart the server. The list accepts comma-separated
+hostnames, ignoring case and surrounding spaces. Enter each hostname without a
+scheme, port, path, or wildcard. List subdomains separately.
+
+The default is an empty list. When LobeHub opens a connection to a listed host,
+manifest discovery and tool calls use the legacy handshake. HTTP authentication
+and SSRF checks still apply.
 
 ## Trigger
 
