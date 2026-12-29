@@ -39,7 +39,7 @@ and SSRF checks still apply.
 
 ## Trigger
 
-Runs automatically every 30 minutes in Asia/Shanghai. If several upstream releases land between runs, the workflow catches up and builds every missed version. Manual dispatch builds the version you specify.
+GitHub Actions schedules checks at minutes 17, 37 and 57 of each hour and may delay or drop runs. Each check targets only the newest upstream tag and skips existing images. Manual dispatch builds the version you specify.
 
 ## Patch repair
 

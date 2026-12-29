@@ -2,8 +2,10 @@ name: Build Patched Docker Image
 
 on:
   schedule:
-    # Every 30 minutes.
-    - cron: '19,49 * * * *'
+    # Best-effort checks away from the top of the hour. Keep each slot identifiable.
+    - cron: '17 * * * *'
+    - cron: '37 * * * *'
+    - cron: '57 * * * *'
   push:
     # Build merged patch changes even if GitHub misses a scheduled run.
     branches: [patch/patched-docker-release]
@@ -305,6 +307,7 @@ jobs:
       - name: Resolve build matrix
         id: resolve
         env:
+          SCHEDULE: ${{ github.event.schedule }}
           GH_TOKEN: ${{ github.token }}
           # A patch update must replace images that already carry this release tag.
           FORCE: ${{ github.event_name == 'push' || github.event.inputs.force }}
@@ -312,6 +315,10 @@ jobs:
           INPUT_PUSH_LATEST: ${{ github.event.inputs.push_latest }}
         run: |
           set -euo pipefail
+
+          if [ -n "${SCHEDULE:-}" ]; then
+            echo "Scheduled check (UTC cron): $SCHEDULE"
+          fi
 
           normalize_tag() {
             local value="$1"
