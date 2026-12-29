@@ -39,7 +39,7 @@ jobs:
             await github.rest.actions.createWorkflowDispatch({
               owner: context.repo.owner,
               repo: context.repo.repo,
-              workflow_id: 'build-patched-docker.yml',
+              workflow_id: 'patched-docker-release.yml',
               ref: 'patch/patched-docker-release',
               inputs: { force: 'true' },
             });
@@ -202,7 +202,7 @@ jobs:
         run: |
           set -euo pipefail
           failed_run="$(gh run list --repo "$GITHUB_REPOSITORY" \
-            --workflow build-patched-docker.yml --status failure --limit 1 \
+            --workflow patched-docker-release.yml --status failure --limit 1 \
             --json databaseId --jq '.[0].databaseId // empty')"
           if [ -n "$failed_run" ]; then
             gh run view "$failed_run" --repo "$GITHUB_REPOSITORY" --log-failed \

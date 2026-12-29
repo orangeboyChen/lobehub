@@ -10,7 +10,7 @@ on:
     # Build merged patch changes even if GitHub misses a scheduled run.
     branches: [patch/patched-docker-release]
     paths:
-      - '.github/workflows/build-patched-docker.yml'
+      - '.github/workflows/patched-docker-release.yml'
       - 'patches/**'
   workflow_dispatch:
     inputs:
