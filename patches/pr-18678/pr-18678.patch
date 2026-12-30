@@ -81,9 +81,9 @@ diff --git a/src/store/chat/slices/agentRun/actions/transports/gateway/gateway.t
 @@ -1944,1 +1944,1 @@
 -      onSessionComplete: ({ authFailed, completion, succeeded, terminalReceived }) => {
 +      onSessionComplete: async ({ authFailed, completion, succeeded, terminalReceived }) => {
-@@ -1957,8 +1982,10 @@
+@@ -1579,8 +1604,10 @@
            const { agentId } = context;
-           if (!agentShareId) this.#retireExternalRow({ agentId, operationId, topicId });
+           this.#retireExternalRow({ agentId, operationId, topicId });
            return;
          }
 +
@@ -256,7 +256,7 @@ index 8693bf8179..f013add9cc 100644
              if (status === 'failed') {
                // The failed row's content is the loading placeholder: announce the error.
                await runLifecycle.afterRunComplete({
-@@ -1355,9 +1360,10 @@ export const createGatewayEventHandler = (
+@@ -1134,9 +1139,10 @@ export const createGatewayEventHandler = (
            if (runtimeType === 'gateway' && runLifecycle) {
              await runLifecycle.completeRun(failedEvent);
              turnApplied(gatewayOperationId);
@@ -265,8 +265,8 @@ index 8693bf8179..f013add9cc 100644
            }
 +          onRunTerminal?.({ succeeded: false });
  
-           // Share visitors must not persist through the owner-scoped
-           // `message.update`: it resolves rows in the CALLER's scope, so the
+           const updateResult = await messageService
+             .updateMessageError(currentAssistantMessageId, messageError, {
 diff --git a/src/store/chat/slices/agentRun/actions/transports/gateway/testUtils.ts b/src/store/chat/slices/agentRun/actions/transports/gateway/testUtils.ts
 index d746c2edb4..a590f584f5 100644
 --- a/src/store/chat/slices/agentRun/actions/transports/gateway/testUtils.ts
