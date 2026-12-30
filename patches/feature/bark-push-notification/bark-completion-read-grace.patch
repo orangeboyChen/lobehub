@@ -15,10 +15,9 @@ diff --git a/apps/server/src/routers/lambda/topic/update.ts b/apps/server/src/ro
 index 6b02c59..ef9c09c 100644
 --- a/apps/server/src/routers/lambda/topic/update.ts
 +++ b/apps/server/src/routers/lambda/topic/update.ts
-@@ -11,7 +11,8 @@ import { withScopedPermission } from '@/business/server/trpc-middlewares/rbacPer
- import { TopicRepository } from '@/database/repositories/topic';
- import { router } from '@/libs/trpc/lambda';
- import { HarnessChangeError, upgradeTopicHarness } from '@/server/services/goAgentRuntime/harness';
+@@ -16,6 +16,7 @@ import { withScopedPermission } from '@/business/server/trpc-middlewares/rbacPer
+   switchTopicHarness,
+ } from '@/server/services/goAgentRuntime/harness';
  import { GoalTopicHandoffService } from '@/server/services/goal/topicHandoff';
 +import { recordAgentCompletionRead } from '@/server/services/notification/completionReadReceipt';
  import { TopicArchiveService } from '@/server/services/topicArchive';
