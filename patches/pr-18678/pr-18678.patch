@@ -17,7 +17,7 @@ diff --git a/src/store/chat/slices/agentRun/actions/transports/gateway/gateway.t
          runtimeType: 'gateway',
        }),
 +      onRunTerminal: ({ succeeded }) => {
-+        if (!result.topicId || continuesGroupMember) return;
++        if (!result.topicId || continuesGroupMember || independentThread) return;
 +        terminalTopicSettle = this.settleTopicOperation({
 +          agentShareId,
 +          context: resolvedMessageContext,
@@ -30,26 +30,19 @@ diff --git a/src/store/chat/slices/agentRun/actions/transports/gateway/gateway.t
 
      // Demux the supervisor's WebSocket: with single-connection multiplexing
      // this WS also carries each broadcast member's streaming events (forwarded
-@@ -1564,9 +1575,9 @@
-           heteroType: result.heteroType,
-           serverOperationId: result.operationId,
-           topicId: result.topicId,
-         }),
+@@ -1564,1 +1564,1 @@
 -      onSessionComplete: ({ authFailed, completion, succeeded, terminalReceived }) => {
 +      onSessionComplete: async ({ authFailed, completion, succeeded, terminalReceived }) => {
-         // The shared run lifecycle completes the op on `agent_runtime_end` / `error`;
-         // this is the terminal-missing fallback so the op never sticks `running`.
-         if (!terminalReceived) this.#get().completeOperation(gatewayOpId);
-
-@@ -1594,9 +1605,13 @@
+@@ -1594,9 +1605,14 @@
            succeeded,
          });
 
          // The supervisor still owns the topic while a member continuation ends.
--        if (result.topicId && !continuesGroupMember) {
+-        if (result.topicId && !continuesGroupMember && !independentThread) {
 +        if (
 +          result.topicId &&
 +          !continuesGroupMember &&
++          !independentThread &&
 +          !(terminalTopicSettle && (await terminalTopicSettle))
 +        ) {
            // The server already settled this topic: the runtime's `finish`
@@ -66,12 +59,13 @@ diff --git a/src/store/chat/slices/agentRun/actions/transports/gateway/gateway.t
        assistantMessageId,
        context,
        // Server-side operation id — needed for tool_result dispatch back over
-@@ -1916,8 +1932,17 @@
+@@ -1916,8 +1932,18 @@
          runId: gatewayOpId,
          runScope: (context.scope === 'sub_agent' ? 'sub_agent' : 'top_level') as RunScope,
          runtimeType: 'gateway',
        }),
 +      onRunTerminal: ({ succeeded }) => {
++        if (independentThread) return;
 +        terminalTopicSettle = this.settleTopicOperation({
 +          agentShareId,
 +          context,
@@ -84,17 +78,9 @@ diff --git a/src/store/chat/slices/agentRun/actions/transports/gateway/gateway.t
 
      // Same demux as the initial-run path: a reconnected supervisor WS can also
      // receive forwarded member events, so route them away from the supervisor
-@@ -1944,9 +1969,9 @@
-           heteroType,
-           serverOperationId: operationId,
-           topicId,
-         }),
+@@ -1944,1 +1944,1 @@
 -      onSessionComplete: ({ authFailed, completion, succeeded, terminalReceived }) => {
 +      onSessionComplete: async ({ authFailed, completion, succeeded, terminalReceived }) => {
-         // A reconnect-local operation has no remaining work once the session
-         // completion callback fires. Real streamed terminals are completed by
-         // the shared run lifecycle; every terminal-missing fallback (including
-         // the preserved external producer case below) must close it here.
 @@ -1957,8 +1982,10 @@
            const { agentId } = context;
            if (!agentShareId) this.#retireExternalRow({ agentId, operationId, topicId });
@@ -260,18 +246,20 @@ index 8693bf8179..f013add9cc 100644
 +          // Terminal run lifecycle. This completion also synchronizes the desktop topic row's
 +          // terminal status; do not defer it until the gateway session disconnects.
 +          // `isCompletedRuntimeEnd` is the clean-vs-not
-@@ -1255,7 +1257,8 @@ export const createGatewayEventHandler = (
+@@ -1255,8 +1257,9 @@ export const createGatewayEventHandler = (
              const { requeued } = await runLifecycle.completeRun({
                ...lifecycleEventBase,
                status,
              });
 +            onRunTerminal?.({ succeeded: status === 'completed' });
+             turnApplied(gatewayOperationId);
              if (status === 'failed') {
                // The failed row's content is the loading placeholder: announce the error.
                await runLifecycle.afterRunComplete({
-@@ -1355,8 +1360,9 @@ export const createGatewayEventHandler = (
+@@ -1355,9 +1360,10 @@ export const createGatewayEventHandler = (
            if (runtimeType === 'gateway' && runLifecycle) {
              await runLifecycle.completeRun(failedEvent);
+             turnApplied(gatewayOperationId);
            } else {
              get().completeOperation(operationId);
            }

@@ -6,74 +6,20 @@ index 7a037a7..562fd7c 100644
          return {
            agentId: item.routeId,
            description: item.description,
-+          groupId: item.groupId,
+           favorite: item.favorite,
++          groupId: item.routeGroupId,
            icon: item.type,
            id: item.id,
-           taskIdentifier: item.taskIdentifier,
-diff --git a/packages/database/src/models/__tests__/recent.test.ts b/packages/database/src/models/__tests__/recent.test.ts
-index 24ae8d8..5ba842e 100644
---- a/packages/database/src/models/__tests__/recent.test.ts
-+++ b/packages/database/src/models/__tests__/recent.test.ts
-@@ -101,6 +101,7 @@ describe('RecentModel', () => {
-         const result = await recentModel.queryRecent();
-         expect(result.map((r) => r.id)).toEqual(['topic-group', 'topic-inbox']);
-         expect(result[0]).toMatchObject({
-+          groupId: 'group-1',
-           id: 'topic-group',
-           type: 'topic',
-           routeId: null,
-diff --git a/packages/database/src/models/recent.ts b/packages/database/src/models/recent.ts
-index a36436a..5e0a0d6 100644
---- a/packages/database/src/models/recent.ts
-+++ b/packages/database/src/models/recent.ts
-@@ -20,6 +20,7 @@ import { buildWorkspaceWhere } from '../utils/workspace';
- 
- export interface RecentDbItem {
-   description?: string | null;
-+  groupId: string | null;
-   id: string;
-   lastAssistantMessage?: string | null;
-   metadata?: any;
-@@ -141,6 +142,7 @@ export class RecentModel {
-         description: withTopicPreview
-           ? topics.description
-           : sql<string | null>`NULL`.as('description'),
-+        groupId: sql<string | null>`${topics.groupId}`.as('group_id'),
-         id: topics.id,
-         taskIdentifier: sql<string | null>`NULL`.as('task_identifier'),
-         metadata: sql<any>`${topics.metadata}`.as('metadata'),
-@@ -189,6 +191,7 @@ export class RecentModel {
-     const documentArm = this.db
-       .select({
-         description: sql<string | null>`NULL`.as('description'),
-+        groupId: sql<string | null>`NULL`.as('group_id'),
-         id: documents.id,
-         taskIdentifier: sql<string | null>`NULL`.as('task_identifier'),
-         metadata: sql<any>`NULL`.as('metadata'),
-@@ -220,6 +223,7 @@ export class RecentModel {
-     const taskArm = this.db
-       .select({
-         description: sql<string | null>`NULL`.as('description'),
-+        groupId: sql<string | null>`NULL`.as('group_id'),
-         id: tasks.id,
-         taskIdentifier: sql<string | null>`${tasks.identifier}`.as('task_identifier'),
-         metadata: sql<any>`NULL`.as('metadata'),
-@@ -261,6 +265,7 @@ export class RecentModel {
-       const preview = previewByTopicId.get(row.id) ?? null;
-       return {
-         description: row.description,
-+        groupId: row.groupId,
-         id: row.id,
-         lastAssistantMessage:
-           preview && preview.length > LAST_MESSAGE_PREVIEW_LENGTH
 diff --git a/packages/types/src/recent.ts b/packages/types/src/recent.ts
 index cf8e32a..52fe846 100644
 --- a/packages/types/src/recent.ts
 +++ b/packages/types/src/recent.ts
-@@ -4,6 +4,7 @@ import type { ChatTopicMetadata } from './topic';
+@@ -4,8 +4,9 @@ import type { ChatTopicMetadata } from './topic';
  export interface RecentItem {
    agentId?: string | null;
    description?: string | null;
+   /** Whether a topic is pinned in its topic list. Set by the `sidebar` feed only. */
+   favorite?: boolean | null;
 +  groupId?: string | null;
    icon: string;
    id: string;

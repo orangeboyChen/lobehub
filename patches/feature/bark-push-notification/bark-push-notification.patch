@@ -18,8 +18,8 @@ index 8a98e8b757..2cbe7e390d 100644
 diff --git a/apps/server/src/services/agentRuntime/CompletionLifecycle/index.ts b/apps/server/src/services/agentRuntime/CompletionLifecycle/index.ts
 --- a/apps/server/src/services/agentRuntime/CompletionLifecycle/index.ts
 +++ b/apps/server/src/services/agentRuntime/CompletionLifecycle/index.ts
-@@ -36,3 +36,3 @@
- import { type CompletionTransition, persistCompletion, settleRunThread } from './persistence';
+@@ -43,3 +43,3 @@
+ } from './persistence';
 -import { recallUserOnCompletion } from './recall';
 +import { recallUserOnCompletion, recallUserOnFailure } from './recall';
  import { type OperationStartParams, reportRunMeterEnd, toRunMeterStart } from './runMeter';
