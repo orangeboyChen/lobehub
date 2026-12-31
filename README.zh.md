@@ -19,6 +19,7 @@
     - 待人工审批用 `critical` 并持续响铃，定时任务失败用 `timeSensitive`，熔断暂停的任务用 `critical`，生成任务完成用 `passive`
     - 除非确实是单用户实例，否则请设置 `BARK_USER_ID` —— 不设的话所有账号的通知都会推到这台手机上
   - `bark-completion-read-grace`：对话完成后先等 4 秒再发 Bark；原有客户端已确认读过同一回合时跳过推送，站内通知即时入库。
+  - `agent-mail-html`：原生 Agent Mail 发送新邮件时支持完整 HTML 报表及对应纯文本正文，原有 Markdown 转换及审批逻辑不变。
 - 上游 PR：
   - [#16609](https://github.com/lobehub/lobehub/pull/16609)：让 connector 详情页头部支持响应式布局
   - [#18239](https://github.com/lobehub/lobehub/pull/18239)：在 SPA 侧边栏显示没有会话的 Agent

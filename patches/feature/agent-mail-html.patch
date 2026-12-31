@@ -1,0 +1,130 @@
+diff --git a/apps/server/src/services/agentIdentity/__tests__/agentMailProvider.test.ts b/apps/server/src/services/agentIdentity/__tests__/agentMailProvider.test.ts
+index f9aec43059..ecbe27b446 100644
+--- a/apps/server/src/services/agentIdentity/__tests__/agentMailProvider.test.ts
++++ b/apps/server/src/services/agentIdentity/__tests__/agentMailProvider.test.ts
+@@ -719,0 +720,20 @@ describe('agent-mail provider — outbound', () => {
++  it('sends a composed report as its original HTML and plain-text alternative', async () => {
++    const { calls, fetchImpl } = createMailFetch();
++    const provider = createAgentMailProvider({ apiKey: 'am_test', fetchImpl });
++    const html =
++      '<!doctype html><html><head><style>td{color:#123456}</style></head><body><table><tr><td>Report</td></tr></table></body></html>';
++
++    await provider.send(ref(), {
++      html,
++      subject: 'Report',
++      text: 'Report',
++      to: 'human@example.com',
++    });
++
++    expect(calls).toContainEqual({
++      body: { html, subject: 'Report', text: 'Report', to: ['human@example.com'] },
++      method: 'POST',
++      path: '/v1/inboxes/inb_1/messages',
++    });
++  });
++
+diff --git a/apps/server/src/services/agentIdentity/providers/agentMail.ts b/apps/server/src/services/agentIdentity/providers/agentMail.ts
+index 28dd9f2281..5fdf9f4309 100644
+--- a/apps/server/src/services/agentIdentity/providers/agentMail.ts
++++ b/apps/server/src/services/agentIdentity/providers/agentMail.ts
+@@ -277,2 +277,8 @@ export const createAgentMailProvider = (
+-      const html = markdownToHtml(message.text);
+-      const text = markdownToPlainText(message.text);
++      // A composed report already contains its complete email document. Keep
++      // its markup and styles intact rather than interpreting it as Markdown.
++      // Thread replies continue using the same Markdown rendering and checks.
++      if (message.html !== undefined && (message.threadKey || message.replyToProviderMessageId)) {
++        throw new Error('HTML is supported for new messages, not thread replies.');
++      }
++      const html = message.html ?? markdownToHtml(message.text);
++      const text = message.html === undefined ? markdownToPlainText(message.text) : message.text;
+diff --git a/apps/server/src/services/toolExecution/serverRuntimes/__tests__/agentEmail.test.ts b/apps/server/src/services/toolExecution/serverRuntimes/__tests__/agentEmail.test.ts
+index 0cec78831c..b1fee0d911 100644
+--- a/apps/server/src/services/toolExecution/serverRuntimes/__tests__/agentEmail.test.ts
++++ b/apps/server/src/services/toolExecution/serverRuntimes/__tests__/agentEmail.test.ts
+@@ -259,0 +260,34 @@ describe('agent-email server runtime', () => {
++  it('delivers a new report HTML document through the owned mailbox', async () => {
++    sendProvider.enabled = true;
++    const sentCount = sendProvider.sent.length;
++    try {
++      const html = '<html><body><h1>Report</h1></body></html>';
++      const result = await runtime().sendMessage({
++        html,
++        subject: 'Report',
++        text: 'Report',
++        to: 'human@example.com',
++      });
++      expect(result.success).toBe(true);
++      expect(sendProvider.sent.at(-1)).toMatchObject({
++        html,
++        text: 'Report',
++        to: 'human@example.com',
++      });
++    } finally {
++      sendProvider.enabled = false;
++      sendProvider.sent.length = sentCount;
++    }
++  });
++
++  it('does not deliver HTML in a thread reply', async () => {
++    const result = await runtime().sendMessage({
++      html: '<p>Report</p>',
++      text: 'Report',
++      threadKey: 'thread_friend',
++      to: 'friend@example.com',
++    });
++    expect(result.success).toBe(false);
++    expect(result.content).toContain('not thread replies');
++  });
++
+diff --git a/apps/server/src/services/toolExecution/serverRuntimes/agentEmail.ts b/apps/server/src/services/toolExecution/serverRuntimes/agentEmail.ts
+index a24eefba68..7783565b8d 100644
+--- a/apps/server/src/services/toolExecution/serverRuntimes/agentEmail.ts
++++ b/apps/server/src/services/toolExecution/serverRuntimes/agentEmail.ts
+@@ -562,0 +563,13 @@ export const agentEmailRuntime: ServerRuntimeRegistration = {
++        // Rich documents are for composing a new message, which already goes
++        // through the existing outbound approval. Keep the unattended reply
++        // path Markdown-only, so it cannot carry material outside its text audit.
++        if (args.html !== undefined && (typeof args.html !== 'string' || !args.html.trim())) {
++          return { content: 'html must be a non-empty string.', success: false };
++        }
++        if (args.html !== undefined && args.threadKey) {
++          return {
++            content: 'html is supported for new messages, not thread replies.',
++            success: false,
++          };
++        }
++
+@@ -608,0 +622 @@ export const agentEmailRuntime: ServerRuntimeRegistration = {
++            ...(args.html === undefined ? {} : { html: args.html }),
+diff --git a/packages/builtin-tool-agent-email/src/manifest.ts b/packages/builtin-tool-agent-email/src/manifest.ts
+index 48ea8948e0..05841c892b 100644
+--- a/packages/builtin-tool-agent-email/src/manifest.ts
++++ b/packages/builtin-tool-agent-email/src/manifest.ts
+@@ -173,0 +174,5 @@ export const AgentEmailManifest: BuiltinToolManifest = {
++          html: {
++            description:
++              'Optional complete, styled HTML body for a new message (not a thread reply). Supply an equivalent plain-text body in text.',
++            type: 'string',
++          },
+diff --git a/packages/builtin-tool-agent-email/src/systemRole.ts b/packages/builtin-tool-agent-email/src/systemRole.ts
+index 19e761b711..267e8523ea 100644
+--- a/packages/builtin-tool-agent-email/src/systemRole.ts
++++ b/packages/builtin-tool-agent-email/src/systemRole.ts
+@@ -11 +11 @@ You own one or more mailboxes. Your context tells you which addresses you own an
+-- **sendMessage** — reply to a message (pass its \`threadKey\` and send to its sender), or send something new. Anything other than a reply to the sender of an existing thread waits for the user's approval.
++- **sendMessage** — reply to a message (pass its \`threadKey\` and send to its sender), or send something new. For a formatted report in a new message, pass the complete HTML document in \`html\` and the corresponding plain-text body in \`text\`. Anything other than a reply to the sender of an existing thread waits for the user's approval.
+diff --git a/packages/builtin-tool-agent-email/src/types.ts b/packages/builtin-tool-agent-email/src/types.ts
+index b81459c497..3003f88ab7 100644
+--- a/packages/builtin-tool-agent-email/src/types.ts
++++ b/packages/builtin-tool-agent-email/src/types.ts
+@@ -104,0 +105,2 @@ export interface SendMessageArgs {
++  /** Optional complete HTML body for a new message, with `text` as its plain alternative. */
++  html?: string;
+diff --git a/packages/types/src/agentAccount.ts b/packages/types/src/agentAccount.ts
+index 769005fb15..bae6124d6f 100644
+--- a/packages/types/src/agentAccount.ts
++++ b/packages/types/src/agentAccount.ts
+@@ -281,0 +282,2 @@ export interface AgentAccountOutboundMessage {
++  /** Optional HTML body for a new message, instead of rendering the Markdown text. */
++  html?: string;
