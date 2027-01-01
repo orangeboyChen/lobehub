@@ -1,0 +1,1573 @@
+diff --git a/apps/server/src/routers/lambda/aiAgent/exec.ts b/apps/server/src/routers/lambda/aiAgent/exec.ts
+index 506aa211f6a229fa114a18026dff9e726b1d1c33..941d0530c4d7598fa3998ff9566ad6399e0e34f1 100644
+--- a/apps/server/src/routers/lambda/aiAgent/exec.ts
++++ b/apps/server/src/routers/lambda/aiAgent/exec.ts
+@@ -18,6 +18,7 @@ import {
+   type AgentInterventionSourceAction,
+   resolveAgentInterventionBySource,
+ } from '@/business/server/agent-run/agentInterventionReview';
++import { hasDurableNativeApproval } from '@/business/server/agent-run/ossNativeApproval';
+ import { AgentOperationModel } from '@/database/models/agentOperation';
+ import type { MessageModel } from '@/database/models/message';
+ import { HumanApprovalAlreadyResolvedError } from '@/database/models/message';
+@@ -244,6 +245,23 @@ export const bridgeLegacyResumeToSourceIntervention = async (
+         return toClientExecAgentResult(dispatch.execution);
+       }
+     }
++    // An incomplete/malformed legacy envelope may not escape a durable
++    // native row. Only genuinely untracked legacy cards retain fallback.
++    for (const plugin of plugins) {
++      const operationId = plugin?.intervention?.operationId;
++      if (
++        operationId &&
++        (await hasDurableNativeApproval(
++          ctx.serverDB,
++          {
++            userId: ctx.userId,
++            workspaceId: ctx.workspaceId ?? undefined,
++          },
++          operationId,
++        ))
++      )
++        throw new HumanApprovalAlreadyResolvedError(parentMessageId ?? 'intervention');
++    }
+   }
+ 
+   return undefined;
+diff --git a/apps/server/src/routers/lambda/aiAgent/intervention.ts b/apps/server/src/routers/lambda/aiAgent/intervention.ts
+index 226abcf41dac788d7782092cf9ae72f3c1078a17..118c97ca317b2d5deb8ab832cf33bc2c21532df9 100644
+--- a/apps/server/src/routers/lambda/aiAgent/intervention.ts
++++ b/apps/server/src/routers/lambda/aiAgent/intervention.ts
+@@ -11,6 +11,7 @@ import {
+   resolveAgentIntervention,
+   resolveAgentInterventionBySource,
+ } from '@/business/server/agent-run/agentInterventionReview';
++import { hasDurableNativeApproval } from '@/business/server/agent-run/ossNativeApproval';
+ import type { MessageModel } from '@/database/models/message';
+ import { router } from '@/libs/trpc/lambda';
+ import {
+@@ -146,6 +147,15 @@ export const stopPendingApprovalBatch = async (
+     }
+   }
+ 
++  if (
++    await hasDurableNativeApproval(
++      ctx.serverDB,
++      { userId: ctx.userId, workspaceId: ctx.workspaceId ?? undefined },
++      input.operationId,
++    )
++  ) {
++    throw new TRPCError({ code: 'CONFLICT', message: 'Reload the approval before stopping it.' });
++  }
+   // A refused stop (the run moved on, a stale or hand-built batch) describes
+   // the request, not a server fault: map it instead of letting it become a 500.
+   return ctx.aiAgentService
+@@ -363,6 +373,20 @@ export const interventionRouter = router({
+         workspaceId: ctx.workspaceId,
+       });
+ 
++      // The older direct-mutation endpoint has no batch/revision envelope.
++      // For a durable native row only the shared Review/source bridge may decide.
++      if (
++        await hasDurableNativeApproval(
++          ctx.serverDB,
++          { userId: ctx.userId, workspaceId: ctx.workspaceId ?? undefined },
++          operationId,
++        )
++      ) {
++        throw new TRPCError({
++          code: 'CONFLICT',
++          message: 'Reload the approval before resolving it.',
++        });
++      }
+       // Build intervention parameters
+       const interventionParams: any = {
+         action,
+diff --git a/apps/server/src/routers/lambda/message.ts b/apps/server/src/routers/lambda/message.ts
+index d4846c701fdccb961ee417699df0d28c51266a84..331beb247c009174247642751d362ff234a7247c 100644
+--- a/apps/server/src/routers/lambda/message.ts
++++ b/apps/server/src/routers/lambda/message.ts
+@@ -43,6 +43,8 @@ import {
+ } from './_helpers/conversationResourceGuard';
+ import { getMessagesPageSizeSchema } from './_helpers/getMessagesPageSize';
+ import { guestRunMessageModel, guestRunMessages } from './_helpers/guestRunReader';
++import { hasDurableNativeApprovalForMessage } from '@/business/server/agent-run/ossNativeApproval';
++
+ import { assertLegacyMessageTargets, assertUnheld, readGoTopics } from './_helpers/legacyTurnGuard';
+ import {
+   assertCanViewMessageFilters,
+@@ -985,6 +987,26 @@ export const messageRouter = router({
+       await assertCanUseMessageTargets(guardCtx(ctx), [id]);
+       await assertCreatorMessageTargets(guardCtx(ctx), [id]);
+       if (value.intervention) await assertUnheld(guardCtx(ctx), id);
++      if (
++        (value.intervention ||
++          value.arguments !== undefined ||
++          value.toolCallId !== undefined ||
++          value.identifier !== undefined ||
++          value.apiName !== undefined ||
++          value.userId !== undefined ||
++          value.id !== undefined ||
++          value.type !== undefined) &&
++        (await hasDurableNativeApprovalForMessage(
++          ctx.serverDB,
++          { userId: ctx.userId, workspaceId: ctx.workspaceId ?? undefined },
++          id,
++        ))
++      ) {
++        throw new TRPCError({
++          code: 'CONFLICT',
++          message: 'Reload the approval and use its Review actions.',
++        });
++      }
+       const resolved = await resolveContext(
+         { agentId, ...options },
+         ctx.serverDB,
+diff --git a/apps/server/src/services/agentRuntime/AgentRuntimeService/executeStep/index.ts b/apps/server/src/services/agentRuntime/AgentRuntimeService/executeStep/index.ts
+index e9abcf37e4cb92916cc8f4ad8828c31bdd213555..e7274ff521069904092a6630223d24472e804c40 100644
+--- a/apps/server/src/services/agentRuntime/AgentRuntimeService/executeStep/index.ts
++++ b/apps/server/src/services/agentRuntime/AgentRuntimeService/executeStep/index.ts
+@@ -17,6 +17,7 @@ import {
+ import type { UIChatMessage } from '@lobechat/types';
+ import debug from 'debug';
+ 
++import { hasDurableNativeApproval } from '@/business/server/agent-run/ossNativeApproval';
+ import { LocalQueueServiceImpl } from '@/server/services/queue/impls';
+ import { createStepObservation, recordStepToolUsage } from '@/server/utils/agentLoopObservation';
+ 
+@@ -382,6 +383,30 @@ export async function executeStep(
+         );
+       }
+ 
++      // A legacy human-intervention delivery may have been queued while the
++      // prior step still held its lock, before Review persistence. After the
++      // lock is acquired, a durable personal Review owns every decision on
++      // that parked operation. ACK the obsolete payload without executing it.
++      if (
++        agentState.status === 'waiting_for_human' &&
++        (params.approvedToolCall || params.humanInput || params.rejectionReason) &&
++        (await hasDurableNativeApproval(
++          deps.serverDB,
++          {
++            userId: deps.userId,
++            workspaceId: deps.workspaceId ?? undefined,
++          },
++          operationId,
++        ))
++      ) {
++        return stepObservation.markExit('skipped', {
++          nextStepScheduled: false,
++          state: agentState,
++          stepResult: null,
++          success: true,
++        });
++      }
++
+       // Only a step that runs reports work: a redelivered one can find the run parked.
+       stopRunMeterSignal ??= startRunMeterSignal(deps.userId, agentState);
+ 
+diff --git a/apps/server/src/services/agentRuntime/__tests__/OssNativeApproval.db.test.ts b/apps/server/src/services/agentRuntime/__tests__/OssNativeApproval.db.test.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..71252d4531ea57616bf7c951641308920c6a51a8
+--- /dev/null
++++ b/apps/server/src/services/agentRuntime/__tests__/OssNativeApproval.db.test.ts
+@@ -0,0 +1,351 @@
++// @vitest-environment node
++import { createHash, randomUUID } from 'node:crypto';
++
++import {
++  agents,
++  agentInterventions,
++  agentOperations,
++  messagePlugins,
++  messages,
++  topics,
++  users,
++} from '@lobechat/database/schemas';
++import { getTestDB } from '@lobechat/database/test-utils';
++import { MessageModel } from '@/database/models/message';
++import { eq } from 'drizzle-orm';
++import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
++
++import type { NotifyAgentInterventionRequiredParams } from '@/business/server/agent-run/agentInterventionReview';
++import { deriveAgentInterventionContinuationOperationId } from '@/business/server/agent-run/agentInterventionIdentity';
++import { interventionRouter } from '@/server/routers/lambda/aiAgent/intervention';
++import { notifyAgentInterventionRequired } from '@/business/server/agent-run/agentInterventionReview';
++import {
++  createNativeApproval,
++  getNativeReview,
++  getNativeReviewBySource,
++  hasDurableNativeApproval,
++  publishNativeResolution,
++  resolveNativeReview,
++  resolveNativeReviewBySource,
++  rollbackNativeResolution,
++} from '@/business/server/agent-run/ossNativeApproval';
++
++const db = await getTestDB();
++vi.mock('@/database/core/db-adaptor', () => ({ getServerDB: () => db }));
++const queue = vi.hoisted(() => ({
++  execAgent: vi.fn(),
++  loadInterventionContinuationState: vi.fn().mockResolvedValue(null),
++  repairInterventionContinuationTopicAnchor: vi.fn().mockResolvedValue(undefined),
++  retirePendingApprovalOperation: vi.fn().mockResolvedValue(undefined),
++  stopPendingApproval: vi.fn().mockResolvedValue(undefined),
++}));
++const notificationPush = vi.hoisted(() => vi.fn());
++vi.mock('@/business/server/notification', () => ({ notifyUser: notificationPush }));
++vi.mock('@/business/server/notification/bark', () => ({
++  isBarkConfigured: () => true,
++  isBarkRecipient: () => true,
++}));
++vi.mock('@/server/services/agentRuntime', () => ({ AgentRuntimeService: class {} }));
++vi.mock('@/server/services/aiAgent', () => ({
++  AiAgentService: class {
++    constructor() {
++      return queue;
++    }
++  },
++}));
++vi.mock('@/server/services/aiChat', () => ({ AiChatService: class {} }));
++vi.mock('@/server/services/heterogeneousAgent', () => ({ HeterogeneousAgentService: class {} }));
++vi.mock('@/server/routers/lambda/aiAgent/interventionNotice', () => ({
++  announceInterventionResolved: vi.fn(),
++}));
++
++const userId = 'oss-native-review-owner';
++const stranger = 'oss-native-review-stranger';
++const agentId = 'agt_oss-native-review';
++const topicId = 'tpc_oss-native-review';
++const operationId = 'op_oss-native-review';
++const assistantId = 'msg_oss-native-assistant';
++const toolMessageId = 'msg_oss-native-tool';
++const batchId = 'oss-native-review-batch';
++const toolCallId = 'call_oss_native_review';
++const args = '{"path":"fixture.txt"}';
++const hash = createHash('sha256').update(args).digest('hex');
++const source = {
++  actorUserId: userId,
++  operationId,
++  batchId,
++  targets: [{ toolCallId, toolMessageId }],
++};
++const notification: NotifyAgentInterventionRequiredParams = {
++  agentId,
++  approvalMode: 'manual',
++  batch: {
++    activityKey: 'oss-native-review-activity',
++    allowedActions: ['approve_tool', 'reject_continue', 'stop'],
++    id: batchId,
++    kind: 'single',
++    sealed: true,
++    stepIndex: 1,
++  },
++  context: { agentId, assistantMessageId: assistantId, operationId, scope: 'main', topicId },
++  items: [
++    {
++      allowedActions: ['approve_tool', 'reject_continue', 'stop', 'edit_arguments'],
++      canonicalToolKey: 'fixture/read',
++      interactionKind: 'tool_approval',
++      requestRevision: { hash, version: 1 },
++      sourceRef: { type: 'runtime', toolCallId, toolMessageId },
++      summary: 'fixture / read',
++      surface: 'binary',
++    },
++  ],
++  summary: 'Review fixture',
++  systemActionEligibility: 'safe_single_binary',
++  userId,
++};
++
++beforeEach(async () => {
++  vi.clearAllMocks();
++  await db.insert(users).values([{ id: userId }, { id: stranger }]);
++  await db.insert(agents).values({ id: agentId, userId });
++  await db.insert(topics).values({ agentId, id: topicId, userId });
++  await db
++    .insert(agentOperations)
++    .values({ agentId, id: operationId, status: 'waiting_for_human', topicId, userId });
++  await db.insert(messages).values([
++    {
++      id: assistantId,
++      role: 'assistant',
++      topicId,
++      userId,
++      tools: [
++        {
++          apiName: 'read',
++          arguments: args,
++          id: toolCallId,
++          identifier: 'fixture',
++          type: 'default',
++        },
++      ],
++    },
++    { id: toolMessageId, parentId: assistantId, role: 'tool', topicId, userId },
++  ]);
++  await db.insert(messagePlugins).values({
++    apiName: 'read',
++    arguments: args,
++    id: toolMessageId,
++    identifier: 'fixture',
++    intervention: { batchId, itemIndex: 0, operationId, status: 'pending', stepIndex: 1 },
++    toolCallId,
++    userId,
++  });
++});
++afterEach(async () => {
++  await db.delete(agentOperations).where(eq(agentOperations.id, operationId));
++  await db.delete(users).where(eq(users.id, userId));
++  await db.delete(users).where(eq(users.id, stranger));
++});
++
++const open = async () => {
++  const url = await createNativeApproval(notification);
++  expect(url).toBeTruthy();
++  const token = new URL(url!).searchParams.get('reviewToken')!;
++  const result = await getNativeReview({ reviewToken: token, userId });
++  expect(result.status).toBe('pending');
++  expect(result.review?.items[0].detail).toMatchObject({
++    arguments: { path: 'fixture.txt' },
++    type: 'tool_approval',
++  });
++  return { token, review: result.review! };
++};
++
++const nativeRequest = (
++  token: string,
++  review: NonNullable<Awaited<ReturnType<typeof getNativeReview>>['review']>,
++) => ({
++  action: { itemIds: [review.items[0].id], scope: 'once' as const, type: 'approve_tool' as const },
++  expectedBatchVersion: review.batch.version,
++  expectedRequestRevisions: { [review.items[0].id]: review.items[0].requestRevision },
++  resolutionRequestId: randomUUID(),
++  reviewToken: token,
++  userId,
++});
++
++describe('OSS native approval with the persisted runtime batch', () => {
++  it('stores only a token hash; owner and exact persisted source are required', async () => {
++    const { token, review } = await open();
++    const rows = await db
++      .select()
++      .from(agentInterventions)
++      .where(eq(agentInterventions.operationId, operationId));
++    expect(rows).toHaveLength(1);
++    expect(rows[0].reviewTokenHash).toBe(createHash('sha256').update(token).digest('hex'));
++    expect(JSON.stringify(rows)).not.toContain(token);
++    expect(JSON.stringify(rows)).not.toContain('fixture.txt');
++    expect(await createNativeApproval(notification)).toBeUndefined();
++    expect(
++      (await getNativeReview({ userId: stranger, reviewToken: token })).authorization.canView,
++    ).toBe(false);
++    expect((await getNativeReviewBySource(source)).handled).toBe(true);
++    await db
++      .update(messagePlugins)
++      .set({ arguments: '{"path":"changed.txt"}' })
++      .where(eq(messagePlugins.id, toolMessageId));
++    expect((await getNativeReview({ userId, reviewToken: token })).authorization.canResolve).toBe(
++      false,
++    );
++    await expect(resolveNativeReview(nativeRequest(token, review))).rejects.toThrow();
++  });
++
++  it('shares the first-winner claim across native and conversation routes, and exact retry recovers it', async () => {
++    const { token, review } = await open();
++    const request = nativeRequest(token, review);
++    const messageModel = new MessageModel(db, userId);
++    // Even a legacy caller racing publication cannot consume this durable card.
++    await expect(
++      messageModel.resolveHumanApproval([
++        {
++          id: toolMessageId,
++          intervention: { resolutionRequestId: 'legacy_race', status: 'approved' },
++        },
++      ]),
++    ).rejects.toThrow();
++    const attempts = await Promise.allSettled([
++      resolveNativeReview(request),
++      resolveNativeReviewBySource({
++        ...source,
++        action: { type: 'reject_continue' },
++        resolutionRequestId: randomUUID(),
++      }),
++    ]);
++    const winners = attempts.flatMap((attempt) =>
++      attempt.status === 'fulfilled' && attempt.value.handled && attempt.value.state === 'claimed'
++        ? [attempt.value]
++        : [],
++    );
++    expect(winners).toHaveLength(1);
++    const winner = winners[0];
++    if (winner.resolutionRequestId === request.resolutionRequestId) {
++      const retry = await resolveNativeReview(request);
++      expect(retry).toMatchObject({ claimId: winner.claimId, state: 'claimed' });
++    }
++    const decision =
++      winner.runtimeAction.type === 'resume_approval'
++        ? winner.runtimeAction.decisions[0].decision
++        : undefined;
++    await expect(
++      messageModel.resolveHumanApproval([
++        {
++          id: toolMessageId,
++          intervention: {
++            resolutionRequestId: winner.resolutionRequestId,
++            status: decision === 'approved' ? 'approved' : 'rejected',
++          },
++        },
++      ]),
++    ).resolves.toBe('applied');
++    expect(winner.runtimeAction).toMatchObject({
++      agentId,
++      operationId,
++      parentMessageId: toolMessageId,
++      type: 'resume_approval',
++    });
++    await publishNativeResolution({
++      actorUserId: userId,
++      claimId: winner.claimId,
++      ownerUserId: userId,
++      resolutionRequestId: winner.resolutionRequestId,
++      status: 'approved',
++    });
++    expect((await getNativeReview({ userId, reviewToken: token })).authorization.canResolve).toBe(
++      false,
++    );
++    expect(await hasDurableNativeApproval(db, { userId }, operationId)).toBe(true);
++  });
++
++  it('uses the same authenticated procedure and real dispatch boundary as the mobile router', async () => {
++    queue.execAgent.mockResolvedValueOnce({
++      autoStarted: true,
++      operationId: 'fixture-continuation',
++      success: true,
++    });
++    await notifyAgentInterventionRequired(notification);
++    expect(notificationPush).toHaveBeenCalledTimes(1);
++    const [notice, options] = notificationPush.mock.calls[0];
++    const token = new URL(options.nativeApprovalUrl).searchParams.get('reviewToken')!;
++    expect(notice.actionUrl).not.toContain(token);
++    const caller = interventionRouter.createCaller({ jwtPayload: { userId }, userId } as never);
++    const result = await caller.getAgentInterventionReview({ reviewToken: token });
++    expect(result.authorization.canResolve).toBe(true);
++    const request = nativeRequest(token, result.review!);
++    const { userId: _owner, ...input } = request;
++    expect(await caller.resolveAgentIntervention(input)).toMatchObject({
++      success: true,
++      status: 'approved',
++    });
++    expect(queue.execAgent).toHaveBeenCalledTimes(1);
++    expect(queue.execAgent.mock.calls[0][0]).toMatchObject({
++      agentId,
++      approvalResolutionRequestId: request.resolutionRequestId,
++      approvalSourceOperationId: operationId,
++      replacesOperationId: operationId,
++      resume: true,
++      resumeApproval: { decision: 'approved', parentMessageId: toolMessageId, toolCallId },
++      topicStartReservationId: deriveAgentInterventionContinuationOperationId({
++        resolutionRequestId: request.resolutionRequestId,
++        userId,
++      }),
++    });
++    expect(await caller.resolveAgentIntervention(input)).toMatchObject({
++      success: true,
++      status: 'approved',
++    });
++    expect(queue.execAgent).toHaveBeenCalledTimes(1);
++  });
++  it('returns the durable row to pending only when the real dispatch probe proves no source claim', async () => {
++    const { token, review } = await open();
++    queue.execAgent.mockRejectedValueOnce(
++      new Error('synthetic queue unavailable before scheduling'),
++    );
++    const caller = interventionRouter.createCaller({ jwtPayload: { userId }, userId } as never);
++    const request = nativeRequest(token, review);
++    const { userId: _owner, ...input } = request;
++    await expect(caller.resolveAgentIntervention(input)).rejects.toThrow();
++    expect((await caller.getAgentInterventionReview({ reviewToken: token })).status).toBe(
++      'pending',
++    );
++    expect(queue.execAgent).toHaveBeenCalledTimes(1);
++  });
++
++  it('rolls back only the owning failed claim, and expires the link without expiring the Web card', async () => {
++    const { token, review } = await open();
++    const request = nativeRequest(token, review);
++    const claim = await resolveNativeReview(request);
++    if (!claim.handled || claim.state !== 'claimed') throw new Error('claim not acquired');
++    expect(await resolveNativeReview(request)).toMatchObject({
++      claimId: claim.claimId,
++      state: 'claimed',
++    });
++    await expect(
++      resolveNativeReview({
++        ...request,
++        action: { type: 'reject_continue', itemIds: [review.items[0].id] },
++      }),
++    ).rejects.toThrow();
++    await rollbackNativeResolution({
++      actorUserId: userId,
++      claimId: claim.claimId,
++      ownerUserId: userId,
++      resolutionRequestId: claim.resolutionRequestId,
++    });
++    await db
++      .update(agentInterventions)
++      .set({ createdAt: new Date(Date.now() - 16 * 60_000) })
++      .where(eq(agentInterventions.operationId, operationId));
++    expect((await getNativeReview({ userId, reviewToken: token })).status).toBe('unavailable');
++    expect(await getNativeReviewBySource(source)).toMatchObject({
++      handled: true,
++      status: 'pending',
++    });
++  });
++});
+diff --git a/apps/server/src/services/agentRuntime/__tests__/executeStep.test.ts b/apps/server/src/services/agentRuntime/__tests__/executeStep.test.ts
+index e209081ceb19808d1dc5705b1ee72ad778d762a8..36a658008806d532de8dc099524b9b19c0f16cab 100644
+--- a/apps/server/src/services/agentRuntime/__tests__/executeStep.test.ts
++++ b/apps/server/src/services/agentRuntime/__tests__/executeStep.test.ts
+@@ -8,6 +8,7 @@ import {
+   deriveAgentInterventionQueueDeduplicationId,
+ } from '@/business/server/agent-run/agentInterventionIdentity';
+ import { createRuntimeExecutors } from '@/server/modules/AgentRuntime/RuntimeExecutors';
++import { hasDurableNativeApproval } from '@/business/server/agent-run/ossNativeApproval';
+ 
+ import { AgentRuntimeService } from '../AgentRuntimeService';
+ import { stubRunningDurableOperation } from '../AgentRuntimeService/__tests__/testUtils';
+@@ -36,6 +37,10 @@ const queueOptions = (scheduleMessage: ReturnType<typeof vi.fn>) => ({
+ });
+ 
+ // Mock all heavy dependencies to isolate executeStep logic
++vi.mock('@/business/server/agent-run/ossNativeApproval', async (load) => ({
++  ...(await load<Record<string, unknown>>()),
++  hasDurableNativeApproval: vi.fn().mockResolvedValue(false),
++}));
+ vi.mock('@/envs/app', () => ({ appEnv: { APP_URL: 'http://localhost:3010' } }));
+ vi.mock('@/database/models/message', () => ({
+   MessageModel: vi.fn().mockImplementation(function () {
+@@ -659,6 +664,38 @@ describe('AgentRuntimeService.executeStep - durable Review lifecycle retry', ()
+   });
+ });
+ 
++it('does not consume a legacy queue delivery after a durable native Review appeared', async () => {
++  vi.mocked(hasDurableNativeApproval).mockResolvedValueOnce(true);
++  const service = new AgentRuntimeService({} as any, 'user-1', { queueService: null });
++  const coordinator = (service as any).coordinator;
++  coordinator.loadAgentState = vi
++    .fn()
++    .mockResolvedValue({
++      ...testRuntimeState(),
++      status: 'waiting_for_human',
++      stepCount: 5,
++      lastModified: new Date().toISOString(),
++    });
++  const process = vi.spyOn((service as any).humanIntervention, 'process');
++  const result = await service.executeStep({
++    operationId: 'op-native',
++    stepIndex: 5,
++    approvedToolCall: { id: 'call-fixture' },
++    toolMessageId: 'tool-fixture',
++  });
++  expect(hasDurableNativeApproval).toHaveBeenCalledWith(
++    expect.anything(),
++    { userId: 'user-1', workspaceId: undefined },
++    'op-native',
++  );
++  expect(result).toMatchObject({
++    success: true,
++    nextStepScheduled: false,
++    state: { status: 'waiting_for_human' },
++  });
++  expect(process).not.toHaveBeenCalled();
++});
++
+ describe('AgentRuntimeService.executeStep - step idempotency (distributed lock)', () => {
+   const createService = () => {
+     const service = new AgentRuntimeService({} as any, 'user-1', { queueService: null });
+diff --git a/packages/business-server/src/agent-run/agentInterventionReview.ts b/packages/business-server/src/agent-run/agentInterventionReview.ts
+index 0c66851e27b66001acef2d507c26019949503840..995de86bbd1154448fd400f4db040f77446c8861 100644
+--- a/packages/business-server/src/agent-run/agentInterventionReview.ts
++++ b/packages/business-server/src/agent-run/agentInterventionReview.ts
+@@ -4,6 +4,15 @@ import { notifyUser } from '../notification';
+ import { NOTIFICATION_CATEGORY, NOTIFICATION_TYPE } from '../notification/categories';
+ import { renderCopy } from '../notification/copy';
+ import { buildConversationPath, previewText } from '../notification/format';
++import {
++  createNativeApprovalForDelivery,
++  getNativeReview,
++  getNativeReviewBySource,
++  resolveNativeReview,
++  resolveNativeReviewBySource,
++  rollbackNativeResolution,
++  publishNativeResolution,
++} from './ossNativeApproval';
+ 
+ export type AgentInterventionReviewStatus =
+   | 'approved'
+@@ -496,26 +505,22 @@ export interface NotifyAgentInterventionRequiredParams {
+   workspaceId?: string;
+ }
+ 
+-/** OSS has no durable intervention review store. Cloud overrides this module. */
++/** OSS supports owner-only native Review for eligible single-tool runtime batches. */
+ export async function getAgentInterventionReview(
+-  _params: GetAgentInterventionReviewParams,
++  params: GetAgentInterventionReviewParams,
+ ): Promise<GetAgentInterventionReviewResult> {
+-  return {
+-    authorization: { canResolve: false, canView: false },
+-    contractVersion: 2,
+-    status: 'unavailable',
+-  };
++  return getNativeReview(params);
+ }
+ 
+ /**
+  * Authenticated read-only lookup for an active chat card. Cloud resolves the
+  * source locators, applies the conversation view ACL, and returns the same v2
+- * review snapshot used by token Review. OSS has no durable generic store.
++ * review snapshot used by token Review. OSS handles only eligible persisted native rows.
+  */
+ export async function getAgentInterventionReviewBySource(
+-  _params: GetAgentInterventionReviewBySourceParams,
++  params: GetAgentInterventionReviewBySourceParams,
+ ): Promise<GetAgentInterventionReviewBySourceResult> {
+-  return { handled: false };
++  return getNativeReviewBySource(params);
+ }
+ 
+ /**
+@@ -523,12 +528,12 @@ export async function getAgentInterventionReviewBySource(
+  * resolution/outbox; never write raw content or result state into chat messages.
+  * Runtime dispatch applies afterToolCall before publishing the final result.
+  * MessageModel.resolveHumanApproval defaults to this claim-only behavior.
+- * OSS fails closed for token-based v2 resolution.
++ * OSS fails closed for unsupported or stale native reviews.
+  */
+ export async function resolveAgentIntervention(
+-  _params: ResolveAgentInterventionParams,
++  params: ResolveAgentInterventionParams,
+ ): Promise<ResolveAgentInterventionResult> {
+-  return { handled: false };
++  return resolveNativeReview(params);
+ }
+ 
+ /**
+@@ -542,20 +547,24 @@ export async function resolveAgentIntervention(
+  * existing in-request message-row claim.
+  */
+ export async function resolveAgentInterventionBySource(
+-  _params: ResolveAgentInterventionBySourceParams,
++  params: ResolveAgentInterventionBySourceParams,
+ ): Promise<ResolveAgentInterventionBySourceResult> {
+-  return { handled: false };
++  return resolveNativeReviewBySource(params);
+ }
+ 
+-/** Cloud conditionally releases only the still-owned claim after runtime dispatch fails. */
++/** Conditionally releases only the still-owned claim after runtime dispatch fails. */
+ export async function rollbackAgentInterventionResolution(
+-  _params: RollbackAgentInterventionResolutionParams,
+-): Promise<void> {}
++  params: RollbackAgentInterventionResolutionParams,
++): Promise<void> {
++  await rollbackNativeResolution(params);
++}
+ 
+ /** Runs only after the authoritative runtime dispatch succeeds. */
+ export async function onAgentInterventionResolutionPublished(
+-  _params: AgentInterventionResolutionPublishedParams,
+-): Promise<void> {}
++  params: AgentInterventionResolutionPublishedParams,
++): Promise<void> {
++  await publishNativeResolution(params);
++}
+ 
+ /**
+  * Completes a heterogeneous resolution only at the producer ACK boundary.
+@@ -589,6 +598,7 @@ export async function acknowledgeAgentInterventionProducerResolution(
+ export async function notifyAgentInterventionRequired(
+   params: NotifyAgentInterventionRequiredParams,
+ ): Promise<void> {
++  const nativeApprovalUrl = await createNativeApprovalForDelivery(params);
+   await notifyUser(
+     {
+       actionUrl: buildConversationPath({
+@@ -615,6 +625,6 @@ export async function notifyAgentInterventionRequired(
+       userId: params.userId,
+       workspaceId: params.workspaceId,
+     },
+-    { fatalOnPersistenceError: true },
++    { fatalOnPersistenceError: true, nativeApprovalUrl },
+   );
+ }
+diff --git a/packages/business-server/src/agent-run/ossNativeApproval.ts b/packages/business-server/src/agent-run/ossNativeApproval.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..8bf8b620a926e4e2b8dddc0953a107a9f79206b9
+--- /dev/null
++++ b/packages/business-server/src/agent-run/ossNativeApproval.ts
+@@ -0,0 +1,730 @@
++import { createHash, randomBytes } from 'node:crypto';
++
++import { isGoOperation } from '@lobechat/const/operationId';
++
++import { getServerDB } from '@/database/core/db-adaptor';
++import { AgentModel } from '@/database/models/agent';
++import { AgentInterventionModel } from '@/database/models/agentIntervention';
++import { AgentOperationModel } from '@/database/models/agentOperation';
++import { MessageModel } from '@/database/models/message';
++import { TopicModel } from '@/database/models/topic';
++import type { LobeChatDatabase } from '@/database/type';
++
++import { isBarkConfigured, isBarkRecipient } from '../notification/bark';
++import { NOTIFICATION_CATEGORY, NOTIFICATION_TYPE } from '../notification/categories';
++import { buildConversationPath } from '../notification/format';
++import { resolvePushEnabled } from '../notification/settings';
++import type {
++  AgentInterventionAllowedAction,
++  AgentInterventionReviewStatus,
++  AgentInterventionResolutionPublishedParams,
++  GetAgentInterventionReviewBySourceParams,
++  GetAgentInterventionReviewBySourceResult,
++  GetAgentInterventionReviewParams,
++  GetAgentInterventionReviewResult,
++  NotifyAgentInterventionRequiredParams,
++  ResolveAgentInterventionBySourceParams,
++  ResolveAgentInterventionParams,
++  ResolveAgentInterventionResult,
++  RollbackAgentInterventionResolutionParams,
++} from './agentInterventionReview';
++import {
++  isNativeBinaryCandidate,
++  type NativeBinarySnapshot,
++  prepareNativeBinaryClaim,
++  projectNativeBinaryReview,
++  validateNativeBinarySnapshot,
++} from './ossNativeApprovalPolicy';
++
++const REVIEW_TTL_MS = 15 * 60 * 1000;
++// Match the runtime parked-intervention window, independently of link expiry.
++const PARKED_TTL_MS = 24 * 60 * 60 * 1000;
++const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex');
++const unavailable = (): GetAgentInterventionReviewResult => ({
++  authorization: { canResolve: false, canView: false },
++  contractVersion: 2,
++  status: 'unavailable',
++});
++const stale = () => new Error('AGENT_INTERVENTION_REVIEW_STALE');
++const denied = () => new Error('AGENT_INTERVENTION_REVIEW_UNAVAILABLE');
++
++type Row = Awaited<ReturnType<AgentInterventionModel['findBatch']>>['interventions'][number];
++type Batch = Awaited<ReturnType<AgentInterventionModel['findBatch']>>;
++type Actor = { userId: string; workspaceId?: string };
++const toDbActions = (actions: AgentInterventionAllowedAction[]): Row['allowedActions'] =>
++  actions.map((action) =>
++    action === 'approve_tool'
++      ? 'approve'
++      : action === 'approve_tool_remember'
++        ? 'approve_remember'
++        : action,
++  );
++const toReviewActions = (actions: Row['allowedActions']): AgentInterventionAllowedAction[] =>
++  actions.flatMap((action) =>
++    action === 'approve'
++      ? ['approve_tool' as const]
++      : action === 'approve_remember'
++        ? ['approve_tool_remember' as const]
++        : action === 'submit_custom'
++          ? []
++          : [action],
++  );
++
++/** The persisted personal conversation is the ACL. Do not use any client-supplied
++ * agent/topic/message metadata or notification payload to resolve it. */
++const loadContext = async (db: LobeChatDatabase, actor: Actor, operationId: string) => {
++  if (actor.workspaceId || isGoOperation(operationId)) return;
++  const operation = await new AgentOperationModel(db, actor.userId).findOwnOperationById(
++    operationId,
++  );
++  if (
++    !operation?.agentId ||
++    !operation.topicId ||
++    operation.userId !== actor.userId ||
++    operation.workspaceId ||
++    operation.parentOperationId ||
++    operation.taskId ||
++    operation.threadId ||
++    operation.chatGroupId ||
++    operation.appContext?.groupId ||
++    operation.appContext?.channelBinding ||
++    operation.appContext?.documentId ||
++    (operation.appContext?.scope && operation.appContext.scope !== 'main')
++  )
++    return;
++  const [topic, agentOwned] = await Promise.all([
++    new TopicModel(db, actor.userId).findById(operation.topicId),
++    new AgentModel(db, actor.userId).existsOwnedById(operation.agentId),
++  ]);
++  if (
++    !topic ||
++    !agentOwned ||
++    topic.userId !== actor.userId ||
++    topic.workspaceId ||
++    topic.senderId ||
++    topic.groupId ||
++    topic.isDeleted ||
++    topic.agentId !== operation.agentId
++  )
++    return;
++  const conversationUrl = buildConversationPath({ agentId: operation.agentId, topicId: topic.id });
++  return { conversationUrl, operation, topic };
++};
++
++const loadSnapshot = async (db: LobeChatDatabase, actor: Actor, row: Row) => {
++  const context = await loadContext(db, actor, row.operationId);
++  if (!context || !row.toolMessageId || row.userId !== actor.userId || row.workspaceId) return;
++  const live = await new AgentOperationModel(db, actor.userId).findLiveByTopic(context.topic.id);
++  if (
++    live.length !== 1 ||
++    live[0].id !== row.operationId ||
++    (context.topic.metadata?.runningOperation?.operationId &&
++      context.topic.metadata.runningOperation.operationId !== row.operationId)
++  )
++    return;
++  const messageModel = new MessageModel(db, actor.userId);
++  const [message, plugin] = await Promise.all([
++    messageModel.findById(row.toolMessageId),
++    messageModel.findMessagePlugin(row.toolMessageId),
++  ]);
++  if (
++    !message?.parentId ||
++    message.isDeleted ||
++    message.threadId ||
++    message.groupId ||
++    !plugin ||
++    plugin.userId !== actor.userId ||
++    !plugin.arguments ||
++    !plugin.toolCallId
++  )
++    return;
++  const assistant = await messageModel.findById(message.parentId);
++  if (!assistant || assistant.isDeleted || assistant.threadId || assistant.groupId) return;
++  const tools = assistant.tools;
++  if (
++    !Array.isArray(tools) ||
++    tools.length !== 1 ||
++    tools[0].id !== plugin.toolCallId ||
++    tools[0].arguments !== plugin.arguments ||
++    tools[0].apiName !== plugin.apiName ||
++    tools[0].identifier !== plugin.identifier
++  )
++    return;
++  // Never render a formerly binary card after its tool identity changes.
++  if (row.canonicalToolKey !== `${plugin.identifier}/${plugin.apiName}`) return;
++  const snapshot: NativeBinarySnapshot = {
++    assistant: {
++      id: assistant.id,
++      role: assistant.role,
++      topicId: assistant.topicId,
++      userId: assistant.userId,
++      workspaceId: assistant.workspaceId,
++    },
++    operation: {
++      ...context.operation,
++      appContext: context.operation.appContext
++        ? {
++            ...context.operation.appContext,
++            scope: context.operation.appContext.scope ?? undefined,
++          }
++        : null,
++    },
++    row: { ...row, allowedActions: toReviewActions(row.allowedActions) },
++    source: {
++      arguments: plugin.arguments,
++      batchId: plugin.intervention?.batchId,
++      itemIndex: plugin.intervention?.itemIndex,
++      messageId: message.id,
++      operationId: plugin.intervention?.operationId,
++      parentMessageId: message.parentId,
++      role: message.role,
++      status: plugin.intervention?.status,
++      stepIndex: plugin.intervention?.stepIndex,
++      toolCallId: plugin.toolCallId,
++      topicId: message.topicId,
++      userId: message.userId,
++      workspaceId: message.workspaceId,
++    },
++    topic: context.topic,
++  };
++  return { ...context, snapshot };
++};
++
++const publicStatus = (row: Row, batch: Batch): AgentInterventionReviewStatus => {
++  if (row.status === 'published' || row.status === 'resolving') return 'resolving';
++  if (row.status === 'resolved' || row.status === 'cancelled') {
++    const action = batch.resolutions.find(
++      (resolution) => resolution.id === row.resolutionId,
++    )?.action;
++    if (action?.type === 'approve' || action?.type === 'approve_remember') return 'approved';
++    if (action?.type === 'reject_continue') return 'rejected';
++    if (action?.type === 'stop') return 'stopped';
++  }
++  return row.status;
++};
++
++const reviewFor = async (
++  db: LobeChatDatabase,
++  actor: Actor,
++  batch: Batch,
++  web = false,
++): Promise<GetAgentInterventionReviewResult> => {
++  if (batch.interventions.length !== 1) return unavailable();
++  const row = batch.interventions[0];
++  const context = await loadContext(db, actor, row.operationId);
++  if (!context) return unavailable();
++  const status = publicStatus(row, batch);
++  if (status !== 'pending')
++    return {
++      authorization: { canResolve: false, canView: true, denialReason: 'stale' },
++      contractVersion: 2,
++      conversationUrl: context.conversationUrl,
++      status,
++    };
++  const loaded = await loadSnapshot(db, actor, row);
++  const review =
++    loaded && projectNativeBinaryReview(loaded.snapshot, actor, row.reviewContext.title);
++  if (!review) return unavailable();
++  if (web) {
++    review.items[0].allowedActions = toReviewActions(row.allowedActions);
++    review.batch.allowedActions = toReviewActions(row.allowedActions).filter(
++      (action) => action === 'approve_tool' || action === 'reject_continue' || action === 'stop',
++    );
++  }
++  return {
++    authorization: { canResolve: true, canView: true },
++    contractVersion: 2,
++    conversationUrl: context.conversationUrl,
++    review,
++    status: 'pending',
++  };
++};
++
++/** Only opt-in to durable native Review for an eligible configured Bark device. */
++export const createNativeApprovalForDelivery = async (
++  params: NotifyAgentInterventionRequiredParams,
++) => {
++  if (!isNativeBinaryCandidate(params) || !isBarkConfigured() || !isBarkRecipient(params.userId))
++    return;
++  const db = await getServerDB();
++  if (
++    !(await resolvePushEnabled(db, {
++      category: NOTIFICATION_CATEGORY.agent,
++      type: NOTIFICATION_TYPE.interventionRequired,
++      userId: params.userId,
++    }))
++  )
++    return;
++  return createNativeApproval(params);
++};
++
++/** Token is sent exactly once on the first durable creation. Notification rows
++ * retain only the ordinary conversation path, not the raw locator. */
++export const createNativeApproval = async (
++  params: NotifyAgentInterventionRequiredParams,
++): Promise<string | undefined> => {
++  if (!isNativeBinaryCandidate(params) || isGoOperation(params.context.operationId)) return;
++  const db = await getServerDB();
++  const actor = { userId: params.userId };
++  const model = new AgentInterventionModel(db, actor.userId);
++  const item = params.items[0];
++  if (item.sourceRef.type !== 'runtime' || !item.canonicalToolKey) return;
++  const existing = await model.findBatch(params.context.operationId, params.batch.id);
++  if (existing.interventions.length) return;
++  const context = await loadContext(db, actor, params.context.operationId);
++  if (
++    !context ||
++    context.operation.status !== 'waiting_for_human' ||
++    context.topic.id !== params.context.topicId ||
++    context.operation.agentId !== params.context.agentId
++  )
++    return;
++  const messageModel = new MessageModel(db, actor.userId);
++  const plugin = await messageModel.findMessagePlugin(item.sourceRef.toolMessageId);
++  if (
++    !plugin?.arguments ||
++    !plugin.identifier ||
++    !plugin.apiName ||
++    item.canonicalToolKey !== `${plugin.identifier}/${plugin.apiName}` ||
++    tokenHash(plugin.arguments) !== item.requestRevision.hash
++  )
++    return;
++  const token = randomBytes(32).toString('base64url');
++  const deadline = new Date(Math.min(params.deadline ?? Infinity, Date.now() + PARKED_TTL_MS));
++  // Validate the exact same persisted snapshot before inserting a row. A
++  // synthetic row is used solely for the policy check, never for mutation.
++  const proposed = {
++    allowedActions: toDbActions(item.allowedActions),
++    batchId: params.batch.id,
++    canonicalToolKey: item.canonicalToolKey,
++    deadline,
++    id: 'not-persisted',
++    interactionKind: 'tool_approval',
++    itemCount: 1,
++    itemIndex: 0,
++    operationId: params.context.operationId,
++    requestRevisionHash: item.requestRevision.hash,
++    sealed: true,
++    source: 'runtime',
++    status: 'pending',
++    stepIndex: params.batch.stepIndex,
++    surface: 'binary',
++    toolCallId: item.sourceRef.toolCallId,
++    toolMessageId: item.sourceRef.toolMessageId,
++    userId: actor.userId,
++    version: 1,
++    workspaceId: null,
++  } as Row;
++  const snapshot = await loadSnapshot(db, actor, proposed);
++  if (
++    !snapshot ||
++    snapshot.snapshot.assistant.id !== params.context.assistantMessageId ||
++    !projectNativeBinaryReview(snapshot.snapshot, actor, item.summary)
++  )
++    return;
++  try {
++    await model.createBatchWithSupersession({
++      batch: {
++        activityKey: params.batch.activityKey,
++        approvalMode: params.approvalMode,
++        batchId: params.batch.id,
++        deadline,
++        operationId: params.context.operationId,
++        source: 'runtime',
++        stepIndex: params.batch.stepIndex,
++        systemActionEligibility: 'review_only',
++        items: [
++          {
++            allowedActions: toDbActions(item.allowedActions),
++            canonicalToolKey: item.canonicalToolKey,
++            interactionKind: 'tool_approval',
++            requestRevisionHash: item.requestRevision.hash,
++            reviewContext: { title: item.summary },
++            reviewTokenHash: tokenHash(token),
++            sanitizedRequest: { apiName: plugin.apiName, identifier: plugin.identifier },
++            surface: 'binary',
++            toolCallId: item.sourceRef.toolCallId,
++            toolMessageId: item.sourceRef.toolMessageId,
++          },
++        ],
++      },
++    });
++  } catch (error) {
++    // A concurrent lifecycle retry may have created another random token. It
++    // alone owns delivery; never store or regenerate either raw locator.
++    const winner = await model.findBatch(params.context.operationId, params.batch.id);
++    if (
++      winner.interventions.length === 1 &&
++      winner.interventions[0].toolMessageId === item.sourceRef.toolMessageId &&
++      winner.interventions[0].requestRevisionHash === item.requestRevision.hash
++    )
++      return;
++    throw error;
++  }
++  return `https://app.lobehub.com/agent-approval?reviewToken=${encodeURIComponent(token)}`;
++};
++
++const tokenBatch = async (db: LobeChatDatabase, actor: Actor, token: string) => {
++  if (actor.workspaceId || !/^[A-Za-z0-9_-]{43}$/.test(token)) return;
++  const model = new AgentInterventionModel(db, actor.userId);
++  const row = await model.findByReviewTokenHash(tokenHash(token));
++  if (
++    !row ||
++    row.workspaceId ||
++    row.userId !== actor.userId ||
++    row.createdAt.getTime() + REVIEW_TTL_MS <= Date.now()
++  )
++    return;
++  const batch = await model.findBatch(row.operationId, row.batchId);
++  if (batch.interventions.length !== 1 || batch.interventions[0].id !== row.id) return;
++  return { batch, model };
++};
++
++export const getNativeReview = async (params: GetAgentInterventionReviewParams) => {
++  const db = await getServerDB();
++  const found = await tokenBatch(db, params, params.reviewToken);
++  return found ? reviewFor(db, params, found.batch) : unavailable();
++};
++
++const sourceBatch = async (
++  db: LobeChatDatabase,
++  params: GetAgentInterventionReviewBySourceParams,
++) => {
++  const actor = { userId: params.actorUserId, workspaceId: params.workspaceId };
++  const model = new AgentInterventionModel(db, actor.userId, actor.workspaceId);
++  const batch = await model.findBatch(params.operationId, params.batchId);
++  if (!batch.interventions.length) {
++    // If any supplied tool locator is durable, a mismatched or partial batch
++    // cannot fall back to the older message-only path.
++    for (const target of params.targets) {
++      if (
++        await AgentInterventionModel.locateByOperationAndToolCall(
++          db,
++          params.operationId,
++          target.toolCallId,
++        )
++      )
++        throw stale();
++    }
++    return;
++  }
++  if (
++    params.shareVisitor ||
++    actor.workspaceId ||
++    batch.interventions.length !== 1 ||
++    params.targets.length !== 1
++  )
++    throw denied();
++  const row = batch.interventions[0];
++  const target = params.targets[0];
++  if (row.toolMessageId !== target.toolMessageId || row.toolCallId !== target.toolCallId)
++    throw stale();
++  return { actor, batch, model, row };
++};
++
++export const getNativeReviewBySource = async (
++  params: GetAgentInterventionReviewBySourceParams,
++): Promise<GetAgentInterventionReviewBySourceResult> => {
++  const db = await getServerDB();
++  const found = await sourceBatch(db, params);
++  if (!found) return { handled: false };
++  const review = await reviewFor(db, found.actor, found.batch, true);
++  return {
++    ...review,
++    handled: true,
++    sourceItemMap: review.authorization.canView
++      ? { [params.targets[0].toolMessageId]: found.row.id }
++      : {},
++  };
++};
++
++const claim = async (
++  db: LobeChatDatabase,
++  actor: Actor,
++  model: AgentInterventionModel,
++  batch: Batch,
++  input: ResolveAgentInterventionParams,
++  web = false,
++): Promise<ResolveAgentInterventionResult> => {
++  const row = batch.interventions[0];
++  if (!row) return { handled: false };
++  const context = await loadContext(db, actor, row.operationId);
++  if (!context || !row.toolMessageId) throw denied();
++  const status = publicStatus(row, batch);
++  const prior = await model.findResolutionByRequestId(input.resolutionRequestId);
++  const retry =
++    prior &&
++    prior.id === row.resolutionId &&
++    prior.actorId === actor.userId &&
++    prior.batchId === row.batchId &&
++    prior.operationId === row.operationId &&
++    ['resolving', 'published'].includes(prior.status);
++  if (status !== 'pending' && !retry)
++    return {
++      contractVersion: 2,
++      conversationUrl: context.conversationUrl,
++      handled: true,
++      ownerUserId: actor.userId,
++      state: 'already_resolved',
++      status: status === 'unavailable' ? 'session_ended' : status,
++    };
++  // A same-request retry may recover an already-prepared continuation. Use
++  // only the previous durable CAS inputs; never infer a new claim from a
++  // resolving card or replay another actor's decision.
++  let claimInput: Parameters<AgentInterventionModel['claimBatch']>[0] | undefined;
++  if (retry) {
++    const action = input.action;
++    const expected = prior.expectedVersions[row.id];
++    const revision = prior.expectedRequestRevisionHashes[row.id];
++    if (
++      !web &&
++      (input.expectedBatchVersion !== expected ||
++        Object.keys(input.expectedRequestRevisions).length !== 1 ||
++        input.expectedRequestRevisions[row.id]?.version !== expected ||
++        input.expectedRequestRevisions[row.id]?.hash !== revision)
++    )
++      throw stale();
++    const requested =
++      action.type === 'approve_tool' && action.itemIds.length === 1 && action.itemIds[0] === row.id
++        ? {
++            type:
++              action.scope === 'remember' ? ('approve_remember' as const) : ('approve' as const),
++            ...(action.edits?.[row.id] && { editedArguments: action.edits[row.id] }),
++          }
++        : action.type === 'reject_continue' &&
++            action.itemIds.length === 1 &&
++            action.itemIds[0] === row.id
++          ? { type: 'reject_continue' as const, ...(action.reason && { reason: action.reason }) }
++          : action.type === 'stop' && action.scope === 'operation'
++            ? { type: 'stop' as const, haltScope: 'operation' as const }
++            : undefined;
++    if (
++      !requested ||
++      (!web && action.type === 'approve_tool' && (action.scope !== 'once' || action.edits))
++    )
++      throw stale();
++    claimInput = {
++      action: requested,
++      actorId: actor.userId,
++      batchId: row.batchId,
++      expectedItemCount: prior.expectedItemCount,
++      expectedRequestRevisionHashes: prior.expectedRequestRevisionHashes,
++      expectedVersions: prior.expectedVersions,
++      operationId: row.operationId,
++      resolutionRequestId: input.resolutionRequestId,
++      scope: prior.scope,
++      selectedInterventionIds: prior.selectedInterventionIds,
++    };
++  } else {
++    const loaded = await loadSnapshot(db, actor, row);
++    if (!loaded) throw stale();
++    claimInput = prepareNativeBinaryClaim(loaded.snapshot, input);
++    if (
++      !claimInput &&
++      web &&
++      input.action.type === 'approve_tool' &&
++      validateNativeBinarySnapshot(loaded.snapshot, actor)
++    ) {
++      const action = input.action;
++      const edits = action.edits;
++      const editedArguments = edits?.[row.id];
++      if (
++        (action.scope === 'remember' && !row.allowedActions.includes('approve_remember')) ||
++        (edits &&
++          (Object.keys(edits).length !== 1 ||
++            !editedArguments ||
++            !row.allowedActions.includes('edit_arguments')))
++      )
++        throw stale();
++      const base = prepareNativeBinaryClaim(loaded.snapshot, {
++        ...input,
++        action: { type: 'approve_tool', scope: 'once', itemIds: action.itemIds },
++      });
++      if (base)
++        claimInput = {
++          ...base,
++          action: {
++            type: action.scope === 'remember' ? 'approve_remember' : 'approve',
++            ...(editedArguments && { editedArguments }),
++          },
++        };
++    }
++  }
++  if (!claimInput) throw stale();
++  const result = await model.claimBatch(claimInput);
++  if (result.outcome === 'conflict' || result.outcome === 'not_found' || !result.resolution)
++    throw stale();
++  const decision = claimInput.action;
++  const operation = context.operation;
++  const runtimeAction =
++    decision.type === 'stop'
++      ? {
++          type: 'stop' as const,
++          batchId: row.batchId,
++          operationId: operation.id,
++          terminalStatus: 'stopped' as const,
++          toolMessageIds: [row.toolMessageId],
++          topicId: context.topic.id,
++        }
++      : {
++          type: 'resume_approval' as const,
++          agentId: operation.agentId!,
++          operationId: operation.id,
++          appContext: {
++            topicId: context.topic.id,
++            ...(operation.appContext?.scope === 'main' && { scope: 'main' as const }),
++            ...(operation.appContext?.sessionId && { sessionId: operation.appContext.sessionId }),
++          },
++          decisions: [
++            {
++              decision:
++                decision.type === 'reject_continue'
++                  ? ('rejected_continue' as const)
++                  : ('approved' as const),
++              parentMessageId: row.toolMessageId,
++              toolCallId: row.toolCallId,
++              ...(decision.type === 'reject_continue' &&
++                decision.reason && { rejectionReason: decision.reason }),
++            },
++          ],
++          parentMessageId: row.toolMessageId,
++        };
++  return {
++    claimId: result.resolution.id,
++    contractVersion: 2,
++    conversationUrl: context.conversationUrl,
++    handled: true,
++    ownerUserId: actor.userId,
++    resolutionRequestId: input.resolutionRequestId,
++    runtimeAction,
++    state: 'claimed',
++  };
++};
++
++export const resolveNativeReview = async (params: ResolveAgentInterventionParams) => {
++  const db = await getServerDB();
++  const found = await tokenBatch(db, params, params.reviewToken);
++  if (!found) return { handled: false } as const;
++  return claim(db, params, found.model, found.batch, params);
++};
++
++export const resolveNativeReviewBySource = async (
++  params: ResolveAgentInterventionBySourceParams,
++): Promise<ResolveAgentInterventionResult> => {
++  const db = await getServerDB();
++  const found = await sourceBatch(db, params);
++  if (!found) return { handled: false };
++  const { row, actor, model, batch } = found;
++  const action = params.action;
++  if (action.type !== 'approve_tool' && action.type !== 'reject_continue' && action.type !== 'stop')
++    throw stale();
++  const nativeAction =
++    action.type === 'approve_tool'
++      ? {
++          ...action,
++          itemIds: [row.id],
++          ...(action.edits && { edits: { [row.id]: action.edits[row.toolMessageId!] } }),
++        }
++      : action.type === 'reject_continue'
++        ? { ...action, itemIds: [row.id] }
++        : action;
++  if (
++    action.type === 'approve_tool' &&
++    action.edits &&
++    (Object.keys(action.edits).length !== 1 || !action.edits[row.toolMessageId!])
++  )
++    throw stale();
++  return claim(
++    db,
++    actor,
++    model,
++    batch,
++    {
++      ...actor,
++      action: nativeAction,
++      reviewToken: '',
++      expectedBatchVersion: row.version,
++      expectedRequestRevisions: {
++        [row.id]: { hash: row.requestRevisionHash, version: row.version },
++      },
++      resolutionRequestId: params.resolutionRequestId,
++    },
++    true,
++  );
++};
++
++const ownedResolution = async (params: RollbackAgentInterventionResolutionParams) => {
++  if (params.workspaceId || params.actorUserId !== params.ownerUserId) throw denied();
++  const model = new AgentInterventionModel(await getServerDB(), params.ownerUserId);
++  const row = await model.findResolutionByRequestId(params.resolutionRequestId);
++  if (
++    !row ||
++    row.id !== params.claimId ||
++    row.actorId !== params.actorUserId ||
++    row.source !== 'runtime'
++  )
++    throw denied();
++  return model;
++};
++
++export const rollbackNativeResolution = async (
++  params: RollbackAgentInterventionResolutionParams,
++) => {
++  const model = await ownedResolution(params);
++  const result = await model.rollbackResolution(params.resolutionRequestId);
++  if (result.outcome === 'conflict' || result.outcome === 'not_found') throw stale();
++};
++
++export const publishNativeResolution = async (
++  params: AgentInterventionResolutionPublishedParams,
++) => {
++  const model = await ownedResolution(params);
++  const published = await model.markResolutionPublished(params.resolutionRequestId);
++  if (published.outcome === 'conflict' || published.outcome === 'not_found') throw stale();
++  const completed = await model.completeRuntimeResolution(params.resolutionRequestId);
++  if (completed.outcome === 'conflict' || completed.outcome === 'not_found') throw stale();
++};
++
++/** The legacy mutation paths may fall back only if no durable runtime row
++ * exists for the exact server-scoped operation. */
++export const hasDurableNativeApproval = async (
++  db: LobeChatDatabase,
++  actor: Actor,
++  operationId: string,
++) => {
++  if (actor.workspaceId) return false;
++  const row = await db.query.agentInterventions.findFirst({
++    columns: { id: true },
++    where: (rows, { and, eq, isNull }) =>
++      and(
++        eq(rows.operationId, operationId),
++        eq(rows.userId, actor.userId),
++        isNull(rows.workspaceId),
++        eq(rows.source, 'runtime'),
++      ),
++  });
++  return !!row;
++};
++
++/** Direct client plugin writes cannot decide or mutate an issued native card. */
++export const hasDurableNativeApprovalForMessage = async (
++  db: LobeChatDatabase,
++  actor: Actor,
++  toolMessageId: string,
++) => {
++  if (actor.workspaceId) return false;
++  const row = await db.query.agentInterventions.findFirst({
++    columns: { id: true },
++    where: (rows, { and, eq, isNull }) =>
++      and(
++        eq(rows.toolMessageId, toolMessageId),
++        eq(rows.userId, actor.userId),
++        isNull(rows.workspaceId),
++        eq(rows.source, 'runtime'),
++        eq(rows.interactionKind, 'tool_approval'),
++        eq(rows.surface, 'binary'),
++        eq(rows.itemCount, 1),
++      ),
++  });
++  return !!row;
++};
+diff --git a/packages/business-server/src/agent-run/ossNativeApprovalPolicy.node-test.mts b/packages/business-server/src/agent-run/ossNativeApprovalPolicy.node-test.mts
+index 4308804a9adce857b73d52ad946f271218078dd1..0fee738032c74d5b7f3651be174757dcd3c26191 100644
+--- a/packages/business-server/src/agent-run/ossNativeApprovalPolicy.node-test.mts
++++ b/packages/business-server/src/agent-run/ossNativeApprovalPolicy.node-test.mts
+@@ -244,7 +244,7 @@ test('notification gate excludes credential forms, workspace, share and superses
+       },
+     ],
+     summary: 'Read file',
+-    systemActionEligibility: 'review_only' as const,
++    systemActionEligibility: 'safe_single_binary' as const,
+     userId: 'owner',
+   };
+   assert.equal(isNativeBinaryCandidate(n), true);
+diff --git a/packages/business-server/src/agent-run/ossNativeApprovalPolicy.ts b/packages/business-server/src/agent-run/ossNativeApprovalPolicy.ts
+index 15e646994527d0ab820387abbad5a4a0db09e636..0c3b725b812c96d264ca59e1022b773bfd551c2a 100644
+--- a/packages/business-server/src/agent-run/ossNativeApprovalPolicy.ts
++++ b/packages/business-server/src/agent-run/ossNativeApprovalPolicy.ts
+@@ -28,6 +28,7 @@ export const isNativeBinaryCandidate = (notification: NotifyAgentInterventionReq
+     (!context.scope || context.scope === 'main') &&
+     Boolean(context.topicId && context.agentId && context.assistantMessageId) &&
+     notification.agentId === context.agentId &&
++    notification.systemActionEligibility === 'safe_single_binary' &&
+     batch.sealed &&
+     batch.kind === 'single' &&
+     items.length === 1 &&
+diff --git a/packages/business-server/src/notification/index.ts b/packages/business-server/src/notification/index.ts
+index 88365d72a9de815d529f9fe407ab6c661803fc1a..8ee8da02fbba57c2dc50a5d218bab15c8adc6ae3 100644
+--- a/packages/business-server/src/notification/index.ts
++++ b/packages/business-server/src/notification/index.ts
+@@ -50,6 +50,8 @@ export interface NotifyUserParams {
+ }
+ 
+ export interface NotifyUserOptions {
++  /** Ephemeral native review locator, only delivered to the configured Bark device. */
++  nativeApprovalUrl?: string;
+   /** Only successful conversation completions have an operation-scoped read grace period. */
+   completionReadReceipt?: { operationId: string; topicId: string };
+   /**
+@@ -143,7 +145,7 @@ export const notifyUser = async (
+       // user-authored and a stray `**` there would reach the lock screen too.
+       title: stripMarkdown(agent.name ?? params.title),
+       // Open the native app; its public scheme does not document a topic route.
+-      url: 'com.lobehub.app://',
++      url: options.nativeApprovalUrl ?? 'com.lobehub.app://',
+     });
+ 
+     await model.createDelivery({
+diff --git a/packages/database/src/repositories/messageApproval/index.ts b/packages/database/src/repositories/messageApproval/index.ts
+index 9aa68c1cb5be0430658b33e4af0fe3d1acbae038..422316ea28edec80702ab15892814d8f5ada10fe 100644
+--- a/packages/database/src/repositories/messageApproval/index.ts
++++ b/packages/database/src/repositories/messageApproval/index.ts
+@@ -1,3 +1,5 @@
++import { and, eq, inArray, isNull } from 'drizzle-orm';
++
+ import { merge } from '@/utils/merge';
+ 
+ import { MessageLookupQueries } from '../../models/message/lookup';
+@@ -9,6 +11,7 @@ import {
+ import type { MessageScopeArgs } from '../../models/message/scope';
+ import type { HumanApprovalResolution, MessageModelOptions } from '../../models/message/types';
+ import { MessageWriteMutations } from '../../models/message/write';
++import { agentInterventionResolutions, agentInterventions } from '../../schemas';
+ import type { LobeChatDatabase } from '../../type';
+ 
+ /**
+@@ -64,6 +67,67 @@ export class MessageApprovalRepo {
+       const lockedRows = await stores.plugins.lockApprovalPluginsForUpdate(ids);
+       const lockedById = new Map(lockedRows.map((row) => [row.id, row]));
+ 
++      // For personal single-tool runtime approvals, once a durable Review
++      // exists, the source message CAS must consume that exact winning claim.
++      // This catches a legacy resume that passed its router fallback just
++      // before the parked lifecycle persisted the durable row. Do not lock
++      // the intervention here: the durable claim already locks it before the
++      // source message, and reversing that order would deadlock.
++      if (!this.workspaceId) {
++        const durable = await trx
++          .select({
++            action: agentInterventionResolutions.action,
++            claimRequestId: agentInterventionResolutions.resolutionRequestId,
++            status: agentInterventions.status,
++            toolMessageId: agentInterventions.toolMessageId,
++          })
++          .from(agentInterventions)
++          .leftJoin(
++            agentInterventionResolutions,
++            eq(agentInterventionResolutions.id, agentInterventions.resolutionId),
++          )
++          .where(
++            and(
++              eq(agentInterventions.userId, this.userId),
++              isNull(agentInterventions.workspaceId),
++              eq(agentInterventions.source, 'runtime'),
++              eq(agentInterventions.interactionKind, 'tool_approval'),
++              eq(agentInterventions.surface, 'binary'),
++              eq(agentInterventions.itemCount, 1),
++              inArray(agentInterventions.toolMessageId, ids),
++            ),
++          );
++        for (const resolution of resolutions) {
++          const review = durable.find((row) => row.toolMessageId === resolution.id);
++          if (!review) continue;
++          const decision = resolution.intervention.status;
++          // An expiry or lifecycle teardown may abort an unclaimed card, but
++          // it must not overwrite a resolution currently being dispatched.
++          if (
++            decision === 'aborted' &&
++            !resolution.intervention.resolutionRequestId &&
++            !['resolving', 'published'].includes(review.status)
++          )
++            continue;
++          const expected =
++            review.action?.type === 'approve' || review.action?.type === 'approve_remember'
++              ? 'approved'
++              : review.action?.type === 'reject_continue'
++                ? 'rejected'
++                : review.action?.type === 'stop'
++                  ? 'aborted'
++                  : undefined;
++          if (
++            !review.claimRequestId ||
++            review.claimRequestId !== resolution.intervention.resolutionRequestId ||
++            expected !== decision ||
++            !['resolving', 'published', 'resolved', 'cancelled'].includes(review.status)
++          ) {
++            throw new HumanApprovalAlreadyResolvedError(resolution.id);
++          }
++        }
++      }
++
+       const rowStates = resolutions.map((resolution) => {
+         const row = lockedById.get(resolution.id);
+         if (!row) throw new HumanApprovalTargetNotFoundError('plugin', resolution.id);

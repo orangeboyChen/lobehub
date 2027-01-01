@@ -101,6 +101,16 @@ jobs:
           pnpm exec vitest run --project server apps/server/src/services/mcp/index.negotiation.test.ts
           pnpm exec vitest run --project app src/libs/mcp/__tests__/client.negotiation.test.ts
 
+      - name: Test native approval DB and runtime dispatch
+        working-directory: source
+        run: |
+          pnpm exec vitest run --project server \
+            apps/server/src/services/agentRuntime/__tests__/OssNativeApproval.db.test.ts \
+            apps/server/src/services/agentRuntime/__tests__/executeStep.test.ts \
+            apps/server/src/services/agentRuntime/__tests__/ParkedInterventionExpiry.db.test.ts \
+            apps/server/src/routers/lambda/__tests__/aiAgent.heteroIntervention.test.ts \
+            apps/server/src/services/notification/__tests__/slots.test.ts
+
       - name: Build Docker image without pushing
         working-directory: source
         run: |

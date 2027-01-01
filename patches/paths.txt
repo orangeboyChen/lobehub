@@ -11,3 +11,4 @@ patches/feature/bark-push-notification/bark-completion-read-grace.patch
 patches/bug/mcp-legacy-http-hosts.patch
 patches/feature/agent-mail-html.patch
 patches/feature/native-agent-approval/native-agent-approval-policy.patch
+patches/feature/native-agent-approval/native-agent-approval.patch
