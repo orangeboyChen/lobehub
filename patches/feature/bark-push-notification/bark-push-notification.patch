@@ -8,7 +8,7 @@ index 8a98e8b757..2cbe7e390d 100644
 +# #######################################
 +
 +# Self-hosted deployment push channel. Set BARK_KEY to deliver iOS pushes.
-+# APP_URL must be the reachable public origin used for notification deep links.
++# APP_URL must be the reachable public origin used for notification avatar URLs.
 +# BARK_KEY=
 +# Self-hosted Bark server. Defaults to the public Bark service.
 +# BARK_SERVER_URL=https://api.day.app
@@ -574,10 +574,10 @@ index 0000000000..3c4951c10f
 +});
 diff --git a/apps/server/src/services/notification/__tests__/notifyUser.test.ts b/apps/server/src/services/notification/__tests__/notifyUser.test.ts
 new file mode 100644
-index 0000000000..39d3f7cf95
+index 0000000000..13e8fdbd6b
 --- /dev/null
 +++ b/apps/server/src/services/notification/__tests__/notifyUser.test.ts
-@@ -0,0 +1,500 @@
+@@ -0,0 +1,505 @@
 +// @vitest-environment node
 +import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 +
@@ -708,21 +708,26 @@ index 0000000000..39d3f7cf95
 +    expect(mockCreate).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: null }));
 +  });
 +
-+  it('pushes and records a delivered delivery row', async () => {
++  it.each([
++    { actionUrl: '/agent/a1/t1', appUrl: 'https://app.example.com' },
++    { actionUrl: '/agent/a1/t1', appUrl: undefined },
++    { actionUrl: undefined, appUrl: undefined },
++  ])('opens the native app and preserves the inbox action: %o', async ({ actionUrl, appUrl }) => {
 +    process.env.BARK_KEY = 'my-key';
 +    const fetchMock = vi.fn().mockResolvedValue(okResponse());
 +    vi.stubGlobal('fetch', fetchMock);
-+    mockAppUrl.value = 'https://app.example.com';
++    mockAppUrl.value = appUrl;
 +
 +    const { notifyUser } = await load();
 +
-+    await notifyUser({ ...baseParams, actionUrl: '/agent/a1/t1' });
++    await notifyUser({ ...baseParams, actionUrl });
 +
 +    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({
 +      body: 'Here is your summary.',
 +      title: 'Agent run finished',
-+      url: 'https://app.example.com/agent/a1/t1',
++      url: 'com.lobehub.app://',
 +    });
++    expect(mockCreate).toHaveBeenCalledWith(expect.objectContaining({ actionUrl }));
 +    expect(mockCreateDelivery).toHaveBeenCalledWith(
 +      expect.objectContaining({
 +        channel: 'push',
@@ -2185,10 +2190,10 @@ index 0000000000..7316390d5b
 +};
 diff --git a/packages/business-server/src/notification/index.ts b/packages/business-server/src/notification/index.ts
 new file mode 100644
-index 0000000000..16cda61508
+index 0000000000..e1543ff1ea
 --- /dev/null
 +++ b/packages/business-server/src/notification/index.ts
-@@ -0,0 +1,146 @@
+@@ -0,0 +1,147 @@
 +import type { NotificationMetadata } from '@lobechat/types';
 +import debug from 'debug';
 +
@@ -2197,7 +2202,7 @@ index 0000000000..16cda61508
 +
 +import { resolveAgentPushMeta } from './agentMeta';
 +import { isBarkConfigured, isBarkRecipient, sendBarkNotification } from './bark';
-+import { buildPublicUrl, stripMarkdown } from './format';
++import { stripMarkdown } from './format';
 +import { resolvePresentation } from './levels';
 +import { resolvePushEnabled } from './settings';
 +
@@ -2221,7 +2226,7 @@ index 0000000000..16cda61508
 + * gets inbox rows plus a push without Cloud's channel registry.
 + */
 +export interface NotifyUserParams {
-+  /** Relative SPA path opened from the inbox and from the push payload. */
++  /** Relative SPA path opened from the inbox. */
 +  actionUrl?: string;
 +  /** Preference grouping, e.g. `agent`. Keys `push.items`. */
 +  category: string;
@@ -2318,7 +2323,8 @@ index 0000000000..16cda61508
 +      // one line of plain text — including the title, since an agent name is
 +      // user-authored and a stray `**` there would reach the lock screen too.
 +      title: stripMarkdown(agent.name ?? params.title),
-+      url: buildPublicUrl(params.actionUrl),
++      // Open the native app; its public scheme does not document a topic route.
++      url: 'com.lobehub.app://',
 +    });
 +
 +    await model.createDelivery({

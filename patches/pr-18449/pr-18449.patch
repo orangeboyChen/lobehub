@@ -80,16 +80,18 @@ index 336991c..c6274de 100644
        agentDisplayName(sidebarAgent) ||
        (isInbox ? t('inbox.title', { ns: 'chat' }) : t('defaultSession', { ns: 'common' })),
 diff --git a/src/features/Home/HomeModeContent.tsx b/src/features/Home/HomeModeContent.tsx
-index f547d22..c8df692 100644
+index d854cb3985..b5f1ac41ac 100644
 --- a/src/features/Home/HomeModeContent.tsx
 +++ b/src/features/Home/HomeModeContent.tsx
-@@ -1,14 +1,14 @@
+@@ -1,16 +1,16 @@
 -import type { RecentItem } from '@lobechat/types';
 +import type { RecentItem, SidebarAgentItem } from '@lobechat/types';
  import { agentDisplayName } from '@lobechat/types';
  import type { FlexboxProps } from '@lobehub/ui';
--import { createStaticStyles, cssVar, cx, Flexbox, Icon, Skeleton, Text } from '@lobehub/ui';
-+import { Avatar, createStaticStyles, cssVar, cx, Flexbox, Icon, Skeleton, Text } from '@lobehub/ui';
+-import { Flexbox, Icon, Skeleton, Text } from '@lobehub/ui';
++import { Avatar, Flexbox, Icon, Skeleton, Text } from '@lobehub/ui';
+ import { cssVar } from '@lobehub/ui/stylex/cssVar.stylex';
+ import * as stylex from '@stylexjs/stylex';
  import { HashIcon } from 'lucide-react';
  import { memo, type ReactNode, useMemo } from 'react';
  import { useTranslation } from 'react-i18next';
@@ -101,7 +103,7 @@ index f547d22..c8df692 100644
  import { useAgentDisplayMeta } from '@/features/AgentTasks/shared/useAgentDisplayMeta';
  // Deep import, not the feature barrel: the inbox renderer loads lazily with
  // HomeInbox, and this surface must not pull it into its own chunk.
-@@ -19,11 +19,13 @@ import { splitBriefs } from '@/features/HomeInbox/splitBriefs';
+@@ -21,11 +21,13 @@ import { splitBriefs } from '@/features/HomeInbox/splitBriefs';
  import { useHomeInboxTopics } from '@/features/HomeInbox/useHomeInboxTopics';
  import Recommendations from '@/features/Recommendations';
  import WorkspaceLink from '@/features/Workspace/WorkspaceLink';
@@ -115,7 +117,7 @@ index f547d22..c8df692 100644
  import { HOME_TOPIC_RECENTS_PARAMS } from '@/store/home/slices/recent/action';
  import { createRecentQueryKey } from '@/store/home/slices/recent/initialState';
  import { homeRecentSelectors } from '@/store/home/slices/recent/selectors';
-@@ -114,6 +116,17 @@ const FLEX_MIN_WIDTH_0 = { minWidth: 0 };
+@@ -112,6 +114,17 @@ const FLEX_MIN_WIDTH_0 = { minWidth: 0 };
  export const resolveRecentsBadgeCount = (fetched: number, shown: number): number | undefined =>
    Math.min(fetched, shown) || undefined;
  
@@ -168,7 +170,7 @@ index f547d22..c8df692 100644
 +          <Avatar
 +            avatar={avatar}
 +            background={backgroundColor}
-             className={styles.topicAvatar}
+             className={stylex.props(styles.topicAvatar).className}
              shape={'circle'}
              size={largeIconSize}
 @@ -265,6 +292,7 @@ const LoadingRows = memo<{ avatarSize?: number; withTime?: boolean }>(
