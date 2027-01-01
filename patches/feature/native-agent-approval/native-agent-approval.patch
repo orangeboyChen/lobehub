@@ -168,10 +168,10 @@ index e9abcf37e4cb92916cc8f4ad8828c31bdd213555..e7274ff521069904092a6630223d2447
  
 diff --git a/apps/server/src/services/agentRuntime/__tests__/OssNativeApproval.db.test.ts b/apps/server/src/services/agentRuntime/__tests__/OssNativeApproval.db.test.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..71252d4531ea57616bf7c951641308920c6a51a8
+index 0000000000000000000000000000000000000000..96fcc0fef0a6a0c7657b23c5c1af63791894ab44
 --- /dev/null
 +++ b/apps/server/src/services/agentRuntime/__tests__/OssNativeApproval.db.test.ts
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,400 @@
 +// @vitest-environment node
 +import { createHash, randomUUID } from 'node:crypto';
 +
@@ -280,6 +280,8 @@ index 0000000000000000000000000000000000000000..71252d4531ea57616bf7c95164130892
 +
 +beforeEach(async () => {
 +  vi.clearAllMocks();
++  vi.stubEnv('KEY_VAULTS_SECRET', Buffer.alloc(32, 7).toString('base64'));
++  vi.stubEnv('KEY_VAULTS_FALLBACK_SECRET', '');
 +  await db.insert(users).values([{ id: userId }, { id: stranger }]);
 +  await db.insert(agents).values({ id: agentId, userId });
 +  await db.insert(topics).values({ agentId, id: topicId, userId });
@@ -315,6 +317,7 @@ index 0000000000000000000000000000000000000000..71252d4531ea57616bf7c95164130892
 +  });
 +});
 +afterEach(async () => {
++  vi.unstubAllEnvs();
 +  await db.delete(agentOperations).where(eq(agentOperations.id, operationId));
 +  await db.delete(users).where(eq(users.id, userId));
 +  await db.delete(users).where(eq(users.id, stranger));
@@ -356,7 +359,9 @@ index 0000000000000000000000000000000000000000..71252d4531ea57616bf7c95164130892
 +    expect(rows[0].reviewTokenHash).toBe(createHash('sha256').update(token).digest('hex'));
 +    expect(JSON.stringify(rows)).not.toContain(token);
 +    expect(JSON.stringify(rows)).not.toContain('fixture.txt');
-+    expect(await createNativeApproval(notification)).toBeUndefined();
++    expect(
++      new URL((await createNativeApproval(notification))!).searchParams.get('reviewToken'),
++    ).toBe(token);
 +    expect(
 +      (await getNativeReview({ userId: stranger, reviewToken: token })).authorization.canView,
 +    ).toBe(false);
@@ -369,6 +374,50 @@ index 0000000000000000000000000000000000000000..71252d4531ea57616bf7c95164130892
 +      false,
 +    );
 +    await expect(resolveNativeReview(nativeRequest(token, review))).rejects.toThrow();
++  });
++
++  it('recovers a stable native link after failed inbox persistence and concurrent retries', async () => {
++    notificationPush.mockRejectedValueOnce(new Error('inbox persistence failed'));
++    await expect(notifyAgentInterventionRequired(notification)).rejects.toThrow(
++      'inbox persistence failed',
++    );
++    const firstUrl = notificationPush.mock.calls[0][1].nativeApprovalUrl;
++    expect(firstUrl).toBeTruthy();
++    await Promise.all([
++      notifyAgentInterventionRequired(notification),
++      notifyAgentInterventionRequired(notification),
++    ]);
++    expect(notificationPush.mock.calls.map(([, options]) => options.nativeApprovalUrl)).toEqual([
++      firstUrl,
++      firstUrl,
++      firstUrl,
++    ]);
++    const rows = await db
++      .select()
++      .from(agentInterventions)
++      .where(eq(agentInterventions.operationId, operationId));
++    expect(rows).toHaveLength(1);
++    vi.stubEnv('KEY_VAULTS_FALLBACK_SECRET', process.env.KEY_VAULTS_SECRET!);
++    vi.stubEnv('KEY_VAULTS_SECRET', Buffer.alloc(32, 8).toString('base64'));
++    expect(await createNativeApproval(notification)).toBe(firstUrl);
++    expect(JSON.stringify(rows)).not.toContain(firstUrl);
++  });
++
++  it('uses one stable locator when the batch is first created concurrently', async () => {
++    await Promise.all([
++      notifyAgentInterventionRequired(notification),
++      notifyAgentInterventionRequired(notification),
++    ]);
++    const urls = notificationPush.mock.calls.map(([, options]) => options.nativeApprovalUrl);
++    expect(urls[0]).toBeTruthy();
++    expect(urls).toEqual([urls[0], urls[0]]);
++  });
++
++  it('preserves conversation fallback without a deployment key', async () => {
++    vi.stubEnv('KEY_VAULTS_SECRET', '');
++    await notifyAgentInterventionRequired(notification);
++    expect(notificationPush.mock.calls[0][1].nativeApprovalUrl).toBeUndefined();
++    expect(await hasDurableNativeApproval(db, { userId }, operationId)).toBe(false);
 +  });
 +
 +  it('shares the first-winner claim across native and conversation routes, and exact retry recovers it', async () => {
@@ -704,11 +753,11 @@ index 0c66851e27b66001acef2d507c26019949503840..995de86bbd1154448fd400f4db040f77
  }
 diff --git a/packages/business-server/src/agent-run/ossNativeApproval.ts b/packages/business-server/src/agent-run/ossNativeApproval.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..8bf8b620a926e4e2b8dddc0953a107a9f79206b9
+index 0000000000000000000000000000000000000000..dda00393397bb2d1fe3c075d6822ca05c871c343
 --- /dev/null
 +++ b/packages/business-server/src/agent-run/ossNativeApproval.ts
-@@ -0,0 +1,730 @@
-+import { createHash, randomBytes } from 'node:crypto';
+@@ -0,0 +1,771 @@
++import { createHash, createHmac, hkdfSync } from 'node:crypto';
 +
 +import { isGoOperation } from '@lobechat/const/operationId';
 +
@@ -750,6 +799,24 @@ index 0000000000000000000000000000000000000000..8bf8b620a926e4e2b8dddc0953a107a9
 +// Match the runtime parked-intervention window, independently of link expiry.
 +const PARKED_TTL_MS = 24 * 60 * 60 * 1000;
 +const tokenHash = (token: string) => createHash('sha256').update(token).digest('hex');
++// Derive a purpose-specific key from the existing deployment key. The signed
++// immutable source tuple makes a retry recover the same unpredictable locator;
++// only its SHA-256 hash is stored. A rotation can recover existing links using
++// the deployment's existing fallback key, without replacing a delivered token.
++const reviewLocatorKeys = () => {
++  const active = process.env.KEY_VAULTS_SECRET?.trim();
++  if (!active) return [];
++  const derive = (secret: string | undefined) => {
++    if (!secret) return;
++    const raw = Buffer.from(secret, 'base64');
++    if (![16, 24, 32].includes(raw.length)) return;
++    return Buffer.from(hkdfSync('sha256', raw, 'lobehub', 'oss-native-approval-locator/v1', 32));
++  };
++  const current = derive(active);
++  if (!current) return [];
++  const previous = derive(process.env.KEY_VAULTS_FALLBACK_SECRET?.trim());
++  return previous ? [current, previous] : [current];
++};
 +const unavailable = (): GetAgentInterventionReviewResult => ({
 +  authorization: { canResolve: false, canView: false },
 +  contractVersion: 2,
@@ -968,8 +1035,8 @@ index 0000000000000000000000000000000000000000..8bf8b620a926e4e2b8dddc0953a107a9
 +  return createNativeApproval(params);
 +};
 +
-+/** Token is sent exactly once on the first durable creation. Notification rows
-+ * retain only the ordinary conversation path, not the raw locator. */
++/** Retries recover the original locator; notification rows retain only the
++ * ordinary conversation path, not the raw locator. */
 +export const createNativeApproval = async (
 +  params: NotifyAgentInterventionRequiredParams,
 +): Promise<string | undefined> => {
@@ -979,8 +1046,36 @@ index 0000000000000000000000000000000000000000..8bf8b620a926e4e2b8dddc0953a107a9
 +  const model = new AgentInterventionModel(db, actor.userId);
 +  const item = params.items[0];
 +  if (item.sourceRef.type !== 'runtime' || !item.canonicalToolKey) return;
++  const keys = reviewLocatorKeys();
++  if (!keys.length) return;
++  const material = JSON.stringify([
++    actor.userId,
++    params.context.operationId,
++    params.batch.id,
++    params.batch.stepIndex,
++    item.sourceRef.toolMessageId,
++    item.sourceRef.toolCallId,
++    item.requestRevision.hash,
++    item.canonicalToolKey,
++  ]);
++  const tokens = keys.map((key) => createHmac('sha256', key).update(material).digest('base64url'));
++  const recover = async (batch: Batch) => {
++    if (batch.interventions.length !== 1) return;
++    const row = batch.interventions[0];
++    if (
++      row.status !== 'pending' ||
++      row.createdAt.getTime() + REVIEW_TTL_MS <= Date.now() ||
++      row.toolMessageId !== item.sourceRef.toolMessageId ||
++      row.toolCallId !== item.sourceRef.toolCallId ||
++      row.requestRevisionHash !== item.requestRevision.hash
++    )
++      return;
++    const token = tokens.find((candidate) => tokenHash(candidate) === row.reviewTokenHash);
++    if (!token || !(await reviewFor(db, actor, batch)).authorization.canResolve) return;
++    return `https://app.lobehub.com/agent-approval?reviewToken=${encodeURIComponent(token)}`;
++  };
 +  const existing = await model.findBatch(params.context.operationId, params.batch.id);
-+  if (existing.interventions.length) return;
++  if (existing.interventions.length) return recover(existing);
 +  const context = await loadContext(db, actor, params.context.operationId);
 +  if (
 +    !context ||
@@ -999,7 +1094,7 @@ index 0000000000000000000000000000000000000000..8bf8b620a926e4e2b8dddc0953a107a9
 +    tokenHash(plugin.arguments) !== item.requestRevision.hash
 +  )
 +    return;
-+  const token = randomBytes(32).toString('base64url');
++  const token = tokens[0];
 +  const deadline = new Date(Math.min(params.deadline ?? Infinity, Date.now() + PARKED_TTL_MS));
 +  // Validate the exact same persisted snapshot before inserting a row. A
 +  // synthetic row is used solely for the policy check, never for mutation.
@@ -1060,18 +1155,13 @@ index 0000000000000000000000000000000000000000..8bf8b620a926e4e2b8dddc0953a107a9
 +      },
 +    });
 +  } catch (error) {
-+    // A concurrent lifecycle retry may have created another random token. It
-+    // alone owns delivery; never store or regenerate either raw locator.
++    // A concurrent lifecycle retry may have created the same batch. Recover
++    // only a persisted matching pending locator; propagate genuine failures.
 +    const winner = await model.findBatch(params.context.operationId, params.batch.id);
-+    if (
-+      winner.interventions.length === 1 &&
-+      winner.interventions[0].toolMessageId === item.sourceRef.toolMessageId &&
-+      winner.interventions[0].requestRevisionHash === item.requestRevision.hash
-+    )
-+      return;
++    if (winner.interventions.length) return recover(winner);
 +    throw error;
 +  }
-+  return `https://app.lobehub.com/agent-approval?reviewToken=${encodeURIComponent(token)}`;
++  return recover(await model.findBatch(params.context.operationId, params.batch.id));
 +};
 +
 +const tokenBatch = async (db: LobeChatDatabase, actor: Actor, token: string) => {
