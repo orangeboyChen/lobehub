@@ -1,0 +1,581 @@
+diff --git a/packages/business-server/src/agent-run/ossNativeApprovalPolicy.node-test.mts b/packages/business-server/src/agent-run/ossNativeApprovalPolicy.node-test.mts
+new file mode 100644
+index 0000000000..4308804a9a
+--- /dev/null
++++ b/packages/business-server/src/agent-run/ossNativeApprovalPolicy.node-test.mts
+@@ -0,0 +1,264 @@
++import assert from 'node:assert/strict';
++import { createHash, randomUUID } from 'node:crypto';
++import { test } from 'node:test';
++
++import {
++  isNativeBinaryCandidate,
++  prepareNativeBinaryClaim,
++  projectNativeBinaryReview,
++} from './ossNativeApprovalPolicy.ts';
++
++const now = 1000;
++const args = '{"path":"readme.md"}';
++const hash = createHash('sha256').update(args).digest('hex');
++const actor = { userId: 'owner' };
++const snapshot = () => ({
++  assistant: {
++    id: 'assistant',
++    role: 'assistant',
++    topicId: 'topic',
++    userId: actor.userId,
++    workspaceId: null,
++  },
++  operation: {
++    agentId: 'agent',
++    id: 'operation',
++    status: 'waiting_for_human',
++    topicId: 'topic',
++    userId: actor.userId,
++    workspaceId: null,
++  },
++  row: {
++    allowedActions: [
++      'approve_tool',
++      'reject_continue',
++      'stop',
++      'edit_arguments',
++      'approve_tool_remember',
++    ] as const,
++    batchId: 'batch',
++    deadline: new Date(now + 1000),
++    id: 'row',
++    interactionKind: 'tool_approval',
++    itemCount: 1,
++    itemIndex: 0,
++    operationId: 'operation',
++    requestRevisionHash: hash,
++    sealed: true,
++    source: 'runtime',
++    status: 'pending',
++    stepIndex: 1,
++    surface: 'binary',
++    toolCallId: 'call',
++    toolMessageId: 'message',
++    userId: actor.userId,
++    version: 1,
++    workspaceId: null,
++  },
++  source: {
++    arguments: args,
++    batchId: 'batch',
++    itemIndex: 0,
++    messageId: 'message',
++    operationId: 'operation',
++    parentMessageId: 'assistant',
++    role: 'tool',
++    status: 'pending',
++    stepIndex: 1,
++    toolCallId: 'call',
++    topicId: 'topic',
++    userId: actor.userId,
++    workspaceId: null,
++  },
++  topic: {
++    agentId: 'agent',
++    groupId: null,
++    id: 'topic',
++    isDeleted: false,
++    senderId: null,
++    userId: actor.userId,
++    workspaceId: null,
++  },
++});
++const request = () => ({
++  ...actor,
++  action: { itemIds: ['row'], scope: 'once' as const, type: 'approve_tool' as const },
++  expectedBatchVersion: 1,
++  expectedRequestRevisions: { row: { hash, version: 1 } },
++  resolutionRequestId: randomUUID(),
++  reviewToken: 'synthetic-test-only',
++});
++
++test('owner sees exact v2 pending binary review, no auto, remember, or edit controls', () => {
++  const review = projectNativeBinaryReview(snapshot(), actor, 'Read file', now);
++  assert.equal(review?.systemActionEligibility, 'review_only');
++  assert.deepEqual(review?.batch.allowedActions, ['approve_tool', 'reject_continue', 'stop']);
++  assert.deepEqual(review?.items[0].requestRevision, { hash, version: 1 });
++  assert.deepEqual(review?.items[0].detail, {
++    arguments: { path: 'readme.md' },
++    title: 'Read file',
++    type: 'tool_approval',
++  });
++});
++
++test('claim parameters are exact sealed-batch CAS values', () => {
++  const input = request();
++  assert.deepEqual(prepareNativeBinaryClaim(snapshot(), input, now), {
++    action: { type: 'approve' },
++    actorId: 'owner',
++    batchId: 'batch',
++    expectedItemCount: 1,
++    expectedRequestRevisionHashes: { row: hash },
++    expectedVersions: { row: 1 },
++    operationId: 'operation',
++    resolutionRequestId: input.resolutionRequestId,
++    scope: 'all',
++    selectedInterventionIds: ['row'],
++  });
++  assert.deepEqual(
++    prepareNativeBinaryClaim(
++      snapshot(),
++      { ...input, action: { itemIds: ['row'], reason: 'no', type: 'reject_continue' } },
++      now,
++    )?.action,
++    { reason: 'no', type: 'reject_continue' },
++  );
++  assert.deepEqual(
++    prepareNativeBinaryClaim(
++      snapshot(),
++      { ...input, action: { scope: 'operation', type: 'stop' } },
++      now,
++    )?.action,
++    { haltScope: 'operation', type: 'stop' },
++  );
++});
++
++test('mismatched owner, source hash, operation, message, batch and stale snapshot fail closed', () => {
++  const input = request();
++  const variants = [
++    { ...snapshot(), operation: { ...snapshot().operation, userId: 'another' } },
++    { ...snapshot(), assistant: { ...snapshot().assistant, userId: 'other' } },
++    { ...snapshot(), topic: { ...snapshot().topic, agentId: 'other' } },
++    { ...snapshot(), source: { ...snapshot().source, arguments: '{}' } },
++    { ...snapshot(), source: { ...snapshot().source, operationId: 'other' } },
++    { ...snapshot(), source: { ...snapshot().source, messageId: 'other' } },
++    { ...snapshot(), source: { ...snapshot().source, batchId: 'other' } },
++    { ...snapshot(), row: { ...snapshot().row, status: 'resolving' } },
++    { ...snapshot(), row: { ...snapshot().row, deadline: new Date(now) } },
++    { ...snapshot(), row: { ...snapshot().row, itemCount: 2 } },
++    { ...snapshot(), row: { ...snapshot().row, surface: 'form' } },
++    { ...snapshot(), topic: { ...snapshot().topic, isDeleted: true } },
++  ];
++  for (const variant of variants) {
++    assert.equal(projectNativeBinaryReview(variant, actor, 'Read file', now), undefined);
++    assert.equal(prepareNativeBinaryClaim(variant, input, now), undefined);
++  }
++  assert.equal(
++    prepareNativeBinaryClaim(snapshot(), { ...input, userId: 'another' }, now),
++    undefined,
++  );
++  assert.equal(
++    prepareNativeBinaryClaim(snapshot(), { ...input, workspaceId: 'workspace' }, now),
++    undefined,
++  );
++});
++
++test('stale, extra, or missing client revisions and unsupported actions cannot claim', () => {
++  const input = request();
++  assert.equal(
++    prepareNativeBinaryClaim(snapshot(), { ...input, expectedBatchVersion: 2 }, now),
++    undefined,
++  );
++  assert.equal(
++    prepareNativeBinaryClaim(snapshot(), { ...input, expectedRequestRevisions: {} }, now),
++    undefined,
++  );
++  assert.equal(
++    prepareNativeBinaryClaim(
++      snapshot(),
++      {
++        ...input,
++        expectedRequestRevisions: {
++          ...input.expectedRequestRevisions,
++          extra: { hash, version: 1 },
++        },
++      },
++      now,
++    ),
++    undefined,
++  );
++  assert.equal(
++    prepareNativeBinaryClaim(
++      snapshot(),
++      { ...input, action: { ...input.action, scope: 'remember' } },
++      now,
++    ),
++    undefined,
++  );
++  assert.equal(
++    prepareNativeBinaryClaim(
++      snapshot(),
++      { ...input, action: { ...input.action, edits: { row: {} } } },
++      now,
++    ),
++    undefined,
++  );
++  assert.equal(
++    prepareNativeBinaryClaim(
++      snapshot(),
++      { ...input, action: { ...input.action, itemIds: ['other'] } },
++      now,
++    ),
++    undefined,
++  );
++});
++
++test('notification gate excludes credential forms, workspace, share and supersession', () => {
++  const n = {
++    agentId: 'agent',
++    approvalMode: 'manual' as const,
++    batch: {
++      activityKey: 'activity',
++      allowedActions: ['approve_tool', 'reject_continue'] as ('approve_tool' | 'reject_continue')[],
++      id: 'batch',
++      kind: 'single' as const,
++      sealed: true as const,
++      stepIndex: 1,
++    },
++    context: {
++      agentId: 'agent',
++      assistantMessageId: 'assistant',
++      operationId: 'operation',
++      topicId: 'topic',
++    },
++    items: [
++      {
++        allowedActions: ['approve_tool', 'reject_continue'] as (
++          'approve_tool' | 'reject_continue'
++        )[],
++        interactionKind: 'tool_approval' as const,
++        requestRevision: { hash, version: 1 },
++        sourceRef: { toolCallId: 'call', toolMessageId: 'message', type: 'runtime' as const },
++        summary: 'Read file',
++        surface: 'binary' as const,
++      },
++    ],
++    summary: 'Read file',
++    systemActionEligibility: 'review_only' as const,
++    userId: 'owner',
++  };
++  assert.equal(isNativeBinaryCandidate(n), true);
++  assert.equal(
++    isNativeBinaryCandidate({ ...n, items: [{ ...n.items[0], surface: 'form' }] }),
++    false,
++  );
++  assert.equal(isNativeBinaryCandidate({ ...n, workspaceId: 'workspace' }), false);
++  assert.equal(isNativeBinaryCandidate({ ...n, shareVisitorUserId: 'visitor' }), false);
++  assert.equal(
++    isNativeBinaryCandidate({
++      ...n,
++      supersedes: { activityKey: 'old', batchId: 'old', operationId: 'old', toolCallIds: ['call'] },
++    }),
++    false,
++  );
++});
+diff --git a/packages/business-server/src/agent-run/ossNativeApprovalPolicy.ts b/packages/business-server/src/agent-run/ossNativeApprovalPolicy.ts
+new file mode 100644
+index 0000000000..15e6469945
+--- /dev/null
++++ b/packages/business-server/src/agent-run/ossNativeApprovalPolicy.ts
+@@ -0,0 +1,305 @@
++import { createHash } from 'node:crypto';
++
++import type {
++  AgentInterventionAllowedAction,
++  AgentInterventionReviewV2,
++  NotifyAgentInterventionRequiredParams,
++  ResolveAgentInterventionParams,
++} from './agentInterventionReview';
++
++/**
++ * Initial OSS native-review scope. Delivery is not authorization: only an
++ * ordinary, personal, single-tool binary batch can enter the native surface.
++ * Workspace/share runs, forms (including credentials), and partial batches
++ * retain their existing conversation UI.
++ */
++export const isNativeBinaryCandidate = (notification: NotifyAgentInterventionRequiredParams) => {
++  const { batch, context, items } = notification;
++  const item = items[0];
++  return (
++    !notification.workspaceId &&
++    !notification.shareVisitorUserId &&
++    !notification.supersedes &&
++    !context.workspaceId &&
++    !context.groupId &&
++    !context.pageId &&
++    !context.taskId &&
++    !context.threadId &&
++    (!context.scope || context.scope === 'main') &&
++    Boolean(context.topicId && context.agentId && context.assistantMessageId) &&
++    notification.agentId === context.agentId &&
++    batch.sealed &&
++    batch.kind === 'single' &&
++    items.length === 1 &&
++    item.interactionKind === 'tool_approval' &&
++    item.surface === 'binary' &&
++    item.sourceRef.type === 'runtime' &&
++    !item.detail &&
++    !item.risk &&
++    item.requestRevision.version === 1 &&
++    /^[a-f0-9]{64}$/.test(item.requestRevision.hash) &&
++    item.allowedActions.includes('approve_tool') &&
++    item.allowedActions.includes('reject_continue') &&
++    batch.allowedActions.includes('approve_tool') &&
++    batch.allowedActions.includes('reject_continue')
++  );
++};
++
++export interface NativeBinarySnapshot {
++  assistant: {
++    id: string;
++    role: string;
++    topicId: string | null;
++    userId: string;
++    workspaceId: string | null;
++  };
++  /** Every value below must be read from the scoped database, not the client. */
++  operation: {
++    agentId: string | null;
++    appContext?: { documentId?: string | null; groupId?: string | null; scope?: string } | null;
++    chatGroupId?: string | null;
++    id: string;
++    taskId?: string | null;
++    threadId?: string | null;
++    status: string;
++    topicId: string | null;
++    userId: string;
++    workspaceId: string | null;
++  };
++  row: {
++    allowedActions: readonly AgentInterventionAllowedAction[];
++    batchId: string;
++    deadline: Date;
++    id: string;
++    interactionKind: string;
++    itemCount: number;
++    itemIndex: number;
++    operationId: string;
++    requestRevisionHash: string;
++    risk?: unknown;
++    sealed: boolean;
++    source: string;
++    stepIndex: number;
++    status: string;
++    surface: string;
++    toolCallId: string;
++    toolMessageId: string | null;
++    userId: string;
++    version: number;
++    workspaceId: string | null;
++  };
++  source: {
++    arguments: string;
++    batchId?: string;
++    messageId: string;
++    operationId?: string;
++    parentMessageId: string | null;
++    role: string;
++    status?: string;
++    stepIndex?: number;
++    itemIndex?: number;
++    toolCallId: string | null;
++    topicId: string | null;
++    userId: string;
++    workspaceId: string | null;
++  };
++  topic: {
++    agentId: string | null;
++    groupId: string | null;
++    id: string;
++    isDeleted: boolean | null;
++    senderId: string | null;
++    userId: string;
++    workspaceId: string | null;
++  };
++}
++
++/**
++ * Recheck the current persisted ownership and operation/message identity.
++ * The caller must use owner-scoped DB queries and the normal conversation
++ * guards before hydration; this function is a second, fail-closed policy
++ * boundary, not a replacement for authenticated tRPC or ACL checks.
++ */
++export const validateNativeBinarySnapshot = (
++  snapshot: NativeBinarySnapshot,
++  actor: { userId: string; workspaceId?: string },
++  now = Date.now(),
++): boolean => {
++  const { assistant, operation, row, source, topic } = snapshot;
++  return (
++    !actor.workspaceId &&
++    assistant.userId === actor.userId &&
++    operation.userId === actor.userId &&
++    row.userId === actor.userId &&
++    source.userId === actor.userId &&
++    topic.userId === actor.userId &&
++    !assistant.workspaceId &&
++    !operation.workspaceId &&
++    !row.workspaceId &&
++    !source.workspaceId &&
++    !topic.workspaceId &&
++    !topic.isDeleted &&
++    !topic.senderId &&
++    operation.status === 'waiting_for_human' &&
++    !operation.taskId &&
++    !operation.threadId &&
++    !operation.chatGroupId &&
++    !operation.appContext?.documentId &&
++    !operation.appContext?.groupId &&
++    (!operation.appContext?.scope || operation.appContext.scope === 'main') &&
++    operation.id === row.operationId &&
++    operation.id === source.operationId &&
++    operation.topicId === topic.id &&
++    operation.agentId === topic.agentId &&
++    !topic.groupId &&
++    assistant.role === 'assistant' &&
++    assistant.topicId === topic.id &&
++    source.parentMessageId === assistant.id &&
++    source.topicId === topic.id &&
++    Boolean(operation.agentId && source.parentMessageId) &&
++    row.status === 'pending' &&
++    !row.risk &&
++    row.allowedActions.includes('approve_tool') &&
++    row.allowedActions.includes('reject_continue') &&
++    row.sealed &&
++    row.itemCount === 1 &&
++    row.itemIndex === 0 &&
++    row.source === 'runtime' &&
++    row.surface === 'binary' &&
++    row.interactionKind === 'tool_approval' &&
++    row.deadline.getTime() > now &&
++    Number.isSafeInteger(row.version) &&
++    row.version > 0 &&
++    source.status === 'pending' &&
++    source.role === 'tool' &&
++    source.stepIndex === row.stepIndex &&
++    source.itemIndex === row.itemIndex &&
++    row.batchId === source.batchId &&
++    row.toolCallId === source.toolCallId &&
++    row.toolMessageId === source.messageId &&
++    row.requestRevisionHash === createHash('sha256').update(source.arguments).digest('hex')
++  );
++};
++
++const safeActions = (actions: readonly AgentInterventionAllowedAction[]) =>
++  actions.filter(
++    (action) => action === 'approve_tool' || action === 'reject_continue' || action === 'stop',
++  );
++
++/** Build the exact v2 snapshot only after access and identity checks succeed. */
++export const projectNativeBinaryReview = (
++  snapshot: NativeBinarySnapshot,
++  actor: { userId: string; workspaceId?: string },
++  title: string,
++  now = Date.now(),
++): AgentInterventionReviewV2 | undefined => {
++  if (!validateNativeBinarySnapshot(snapshot, actor, now)) return;
++  const { operation, row, source, topic } = snapshot;
++  const allowedActions = safeActions(row.allowedActions);
++  let args: unknown;
++  try {
++    args = JSON.parse(source.arguments);
++  } catch {
++    return;
++  }
++  if (!args || typeof args !== 'object' || Array.isArray(args)) return;
++  return {
++    batch: {
++      allowedActions,
++      id: row.batchId,
++      itemIds: [row.id],
++      kind: 'single',
++      version: row.version,
++    },
++    context: {
++      agentId: operation.agentId!,
++      assistantMessageId: source.parentMessageId!,
++      operationId: operation.id,
++      scope: 'main',
++      topicId: topic.id,
++    },
++    deadline: row.deadline.getTime(),
++    id: row.id,
++    items: [
++      {
++        allowedActions,
++        detail: { arguments: args as Record<string, unknown>, title, type: 'tool_approval' },
++        id: row.id,
++        interactionKind: 'tool_approval',
++        requestRevision: { hash: row.requestRevisionHash, version: row.version },
++        source: 'runtime',
++        status: 'pending',
++        surface: 'binary',
++      },
++    ],
++    summary: title,
++    systemActionEligibility: 'review_only',
++  };
++};
++
++/**
++ * Translate a native once/reject/stop request into the public DB model's
++ * sealed-snapshot CAS parameters. No mutation, dispatch, or automatic approval
++ * takes place here. The caller must invoke claimBatch atomically, then the
++ * existing dispatch/rollback lifecycle; this input is never execution authority.
++ */
++export const prepareNativeBinaryClaim = (
++  snapshot: NativeBinarySnapshot,
++  input: ResolveAgentInterventionParams,
++  now = Date.now(),
++) => {
++  if (!validateNativeBinarySnapshot(snapshot, input, now)) return;
++  const { row } = snapshot;
++  const revision = input.expectedRequestRevisions[row.id];
++  if (
++    Object.keys(input.expectedRequestRevisions).length !== 1 ||
++    input.expectedBatchVersion !== row.version ||
++    revision?.version !== row.version ||
++    revision.hash !== row.requestRevisionHash ||
++    !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(input.resolutionRequestId)
++  )
++    return;
++
++  const { action } = input;
++  let claimAction:
++    | { type: 'approve' }
++    | { type: 'reject_continue'; reason?: string }
++    | { haltScope: 'operation'; type: 'stop' };
++  if (
++    action.type === 'approve_tool' &&
++    action.scope === 'once' &&
++    !action.edits &&
++    action.itemIds.length === 1 &&
++    action.itemIds[0] === row.id &&
++    row.allowedActions.includes('approve_tool')
++  ) {
++    claimAction = { type: 'approve' };
++  } else if (
++    action.type === 'reject_continue' &&
++    action.itemIds.length === 1 &&
++    action.itemIds[0] === row.id &&
++    row.allowedActions.includes('reject_continue')
++  ) {
++    claimAction = { ...(action.reason && { reason: action.reason }), type: 'reject_continue' };
++  } else if (
++    action.type === 'stop' &&
++    action.scope === 'operation' &&
++    row.allowedActions.includes('stop')
++  ) {
++    claimAction = { haltScope: 'operation', type: 'stop' };
++  } else {
++    return;
++  }
++  return {
++    action: claimAction,
++    actorId: input.userId,
++    batchId: row.batchId,
++    expectedItemCount: 1,
++    expectedRequestRevisionHashes: { [row.id]: row.requestRevisionHash },
++    expectedVersions: { [row.id]: row.version },
++    operationId: row.operationId,
++    resolutionRequestId: input.resolutionRequestId,
++    scope: 'all' as const,
++    selectedInterventionIds: [row.id],
++  };
++};

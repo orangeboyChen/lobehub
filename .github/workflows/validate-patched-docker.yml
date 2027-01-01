@@ -84,6 +84,10 @@ jobs:
           node-version: '24'
           package-manager-cache: false
 
+      - name: Test native approval policy
+        working-directory: source
+        run: node --experimental-strip-types --test packages/business-server/src/agent-run/ossNativeApprovalPolicy.node-test.mts
+
       - name: Set up upstream pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -96,6 +100,16 @@ jobs:
           pnpm install --ignore-scripts
           pnpm exec vitest run --project server apps/server/src/services/mcp/index.negotiation.test.ts
           pnpm exec vitest run --project app src/libs/mcp/__tests__/client.negotiation.test.ts
+
+      - name: Test native approval DB and runtime dispatch
+        working-directory: source
+        run: |
+          pnpm exec vitest run --project server \
+            apps/server/src/services/agentRuntime/__tests__/OssNativeApproval.db.test.ts \
+            apps/server/src/services/agentRuntime/__tests__/executeStep.test.ts \
+            apps/server/src/services/agentRuntime/__tests__/ParkedInterventionExpiry.db.test.ts \
+            apps/server/src/routers/lambda/__tests__/aiAgent.heteroIntervention.test.ts \
+            apps/server/src/services/notification/__tests__/slots.test.ts
 
       - name: Build Docker image without pushing
         working-directory: source
