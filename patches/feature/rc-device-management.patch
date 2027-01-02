@@ -925,6 +925,34 @@ index 2db6b98c79..61a5691150 100644
 +          <ManagedDeviceConnectTab device={device} onOpenTerminal={() => setTab('terminal')} />
 +        )}
  
+diff --git a/src/features/DeviceManager/DeviceHealth/viewState.test.ts b/src/features/DeviceManager/DeviceHealth/viewState.test.ts
+index 4c0765cbb4..245f40be73 100644
+--- a/src/features/DeviceManager/DeviceHealth/viewState.test.ts
++++ b/src/features/DeviceManager/DeviceHealth/viewState.test.ts
+@@ -77,2 +77,7 @@ describe('latestUsageView', () => {
+ 
++  it('does not treat a requested RC home allocation as a measured disk utilization series', () => {
++    const view = latestUsageView({ data: { ...reported, diskCapacityKind: 'requested-home' } });
++    expect(view).toMatchObject({ latest: { diskPercent: null }, reportsDisk: false });
++  });
++
+   // An lh / desktop version that predates disk reporting would otherwise show a permanent em dash.
+diff --git a/src/features/DeviceManager/DeviceHealth/viewState.ts b/src/features/DeviceManager/DeviceHealth/viewState.ts
+index 38751de346..9b387209e4 100644
+--- a/src/features/DeviceManager/DeviceHealth/viewState.ts
++++ b/src/features/DeviceManager/DeviceHealth/viewState.ts
+@@ -58,7 +58,9 @@ export const latestUsageView = (state: {
+   const { data } = state;
++  const latest = data && data.points.length > 0 ? buildHealthTimeline(data).latest : null;
++  const requestedHome = data?.diskCapacityKind === 'requested-home';
+   return {
+-    latest: data && data.points.length > 0 ? buildHealthTimeline(data).latest : null,
++    latest: latest && requestedHome ? { ...latest, diskPercent: null } : latest,
+     loading: false,
+     // A series cached before devices reported the disk has no such field.
+-    reportsDisk: !!data?.diskTotalBytes,
++    reportsDisk: !requestedHome && !!data?.diskTotalBytes,
+     // Load reads as a share of the cores, so it needs the core count too.
 diff --git a/src/features/DeviceManager/DeviceHoverPanel.tsx b/src/features/DeviceManager/DeviceHoverPanel.tsx
 index d8527bf0ab..d017a87555 100644
 --- a/src/features/DeviceManager/DeviceHoverPanel.tsx
@@ -1026,3 +1054,22 @@ index 32da5e48f7..bdc68cf2dc 100644
 +        ? t('devices.detail.hardwareDisk', { size: formatSize(data.diskTotalBytes) })
 +        : null,
    ].filter(Boolean);
+diff --git a/src/features/DeviceManager/DeviceRow.tsx b/src/features/DeviceManager/DeviceRow.tsx
+index ff8d7ae9de..429c3f98da 100644
+--- a/src/features/DeviceManager/DeviceRow.tsx
++++ b/src/features/DeviceManager/DeviceRow.tsx
+@@ -13,2 +13,3 @@ import { useTranslation } from 'react-i18next';
+ 
++import { useRcProfiles } from '@/business/client/features/RcComputer';
+ import type { WorkspaceAdminCloudDeviceGovernance } from '@/business/client/hooks/useWorkspaceAdminCloudDevices';
+@@ -97,3 +98,9 @@ const DeviceRow = memo<DeviceRowProps>(
+     const freshUsage = online && !managedStatus ? currentUsage(data) : null;
+-    const freshDiskPercent = freshUsage ? (data?.points.at(-1)?.diskPercent ?? null) : null;
++    // A saved pre-upgrade RC series may still contain host disk usage.
++    const rcProfiles = useRcProfiles(device.scope === 'personal' && isManaged);
++    const isRc =
++      data?.diskCapacityKind === 'requested-home' ||
++      !!rcProfiles?.registrations.includes(device.deviceId);
++    const freshDiskPercent =
++      freshUsage && !isRc ? (data?.points.at(-1)?.diskPercent ?? null) : null;
+ 
