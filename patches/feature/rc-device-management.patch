@@ -1,25 +1,34 @@
 diff --git a/apps/server/src/routers/lambda/device/index.procedures.test.ts b/apps/server/src/routers/lambda/device/index.procedures.test.ts
-index e38ba746f2..9fded8cb6e 100644
+index e38ba746f2..bba9ddff56 100644
 --- a/apps/server/src/routers/lambda/device/index.procedures.test.ts
 +++ b/apps/server/src/routers/lambda/device/index.procedures.test.ts
-@@ -107,2 +107,6 @@ function expected(): Array<
+@@ -107,2 +107,7 @@ function expected(): Array<
      ['pushGitBranch', 'mutation', 12],
++    ['rcConnectionInfo', 'query', 13],
 +    ['rcCreate', 'mutation', 13],
 +    ['rcManage', 'mutation', 13],
 +    ['rcProfiles', 'query', 11],
 +    ['rcResizeOptions', 'query', 13],
      ['readExternalAssetForPublish', 'query', 15],
 diff --git a/apps/server/src/routers/lambda/device/rc.ts b/apps/server/src/routers/lambda/device/rc.ts
-index 36f4d7b0ee..f9f57b4949 100644
+index 36f4d7b0ee..1fb3000de7 100644
 --- a/apps/server/src/routers/lambda/device/rc.ts
 +++ b/apps/server/src/routers/lambda/device/rc.ts
 @@ -12,3 +12,3 @@ import { deviceGateway } from '@/server/services/deviceGateway';
  import { createComputer, personalClient, requireDevice } from '@/server/services/rc';
 -import { idPattern } from '@/server/services/rc/workspace';
-+import { idPattern, resizeOptions } from '@/server/services/rc/workspace';
++import { connectionInfo, idPattern, resizeOptions } from '@/server/services/rc/workspace';
  
-@@ -62,2 +62,10 @@ export const rcProcedures = {
+@@ -62,2 +62,18 @@ export const rcProcedures = {
    }),
++  rcConnectionInfo: session
++    .input(z.object({ deviceId: id }).strict())
++    .query(async ({ ctx, input }) => {
++      const client = await requireDevice(ctx.serverDB, ctx, input.deviceId);
++      const row = await client.get(ctx.userId, input.deviceId);
++      if (!row) throw new TRPCError({ code: 'NOT_FOUND' });
++      return connectionInfo(row);
++    }),
 +  rcResizeOptions: session
 +    .input(z.object({ deviceId: id }).strict())
 +    .query(async ({ ctx, input }) => {
@@ -261,15 +270,19 @@ index 0000000000..146bb75a0a
 +  };
 +}
 diff --git a/apps/server/src/services/rc/workspace.test.ts b/apps/server/src/services/rc/workspace.test.ts
-index 9818c317ea..aee81ebd21 100644
+index 9818c317ea..7a80a51d4e 100644
 --- a/apps/server/src/services/rc/workspace.test.ts
 +++ b/apps/server/src/services/rc/workspace.test.ts
-@@ -16,2 +16,4 @@ import {
+@@ -13,2 +13,3 @@ import {
+   canIssue,
++  connectionInfo,
+   idPattern,
+@@ -16,2 +17,4 @@ import {
    runtimeInfo,
 +  requestedGiB,
 +  resizeOptions,
    WorkspaceClient,
-@@ -361 +363,17 @@ test('resident preflight refuses missing sockets, incompatible CLI and failed to
+@@ -361 +364,66 @@ test('resident preflight refuses missing sockets, incompatible CLI and failed to
  });
 +
 +test('resize choices reflect the existing requested home and Docker volumes, not live filesystem size or mutable list cache', async () => {
@@ -287,20 +300,75 @@ index 9818c317ea..aee81ebd21 100644
 +  assert.equal(requestedGiB('465.9Gi'), null);
 +  assert.equal(requestedGiB('9007199254740991Gi'), null);
 +});
++
++test('RC protocol metadata distinguishes defaults, pending reconciliation and configured-but-unverified listeners', async () => {
++  const { client } = fixture();
++  await client.create('alice', id, 'small');
++  const row = (await client.get('alice', id))!;
++  row.status = {
++    conditions: [{ observedGeneration: 1, status: 'True', type: 'Ready' }],
++    dataPlane: { accessTokenSecretName: 'private-token-name' },
++    observedGeneration: 1,
++  };
++  assert.deepEqual(connectionInfo(row).protocols, {
++    e2b: 'disabled',
++    opensandbox: 'disabled',
++    ssh: 'disabled',
++  });
++
++  row.spec.dataPlane = { enabled: true, ssh: { enabled: true } };
++  row.status.observedGeneration = 0;
++  assert.deepEqual(connectionInfo(row).protocols, {
++    e2b: 'pending',
++    opensandbox: 'pending',
++    ssh: 'missing-ssh-key',
++  });
++
++  row.status.observedGeneration = 1;
++  row.spec.dataPlane.ssh!.authorizedKeys = ['private-key-metadata-placeholder'];
++  const info = connectionInfo(row);
++  assert.deepEqual(info.protocols, {
++    e2b: 'configured-unverified',
++    opensandbox: 'configured-unverified',
++    ssh: 'configured-unverified',
++  });
++  assert.equal(JSON.stringify(info).includes('private-'), false);
++
++  row.status.dataPlane = undefined;
++  assert.deepEqual(connectionInfo(row).protocols, {
++    e2b: 'pending',
++    opensandbox: 'pending',
++    ssh: 'pending',
++  });
++  row.spec.dataPlane.ssh!.enabled = false;
++  assert.equal(connectionInfo(row).protocols.ssh, 'disabled');
++  row.spec.dataPlane.enabled = false;
++  assert.deepEqual(connectionInfo(row).protocols, {
++    e2b: 'disabled',
++    opensandbox: 'disabled',
++    ssh: 'disabled',
++  });
++});
 diff --git a/apps/server/src/services/rc/workspace.ts b/apps/server/src/services/rc/workspace.ts
-index d4f2754cff..c1dc8815d6 100644
+index d4f2754cff..ca3125adaa 100644
 --- a/apps/server/src/services/rc/workspace.ts
 +++ b/apps/server/src/services/rc/workspace.ts
-@@ -34,3 +34,7 @@ export type Workspace = {
+@@ -34,4 +34,13 @@ export type Workspace = {
    };
 -  spec: { desiredState: 'Suspended' | 'Running' };
 +  spec: {
++    dataPlane?: {
++      enabled?: boolean;
++      ssh?: { enabled?: boolean; authorizedKeys?: string[]; authorizedKeysSecretRefs?: unknown[] };
++    };
 +    desiredState: 'Suspended' | 'Running';
 +    storage?: { size?: string };
 +    docker?: { volume?: { size?: string } };
 +  };
    status?: {
-@@ -138,2 +142,29 @@ export function runtimeInfo(row: Workspace) {
++    dataPlane?: { accessTokenSecretName?: string };
+     conditions?: { type: string; status: string; reason?: string; observedGeneration?: number }[];
+@@ -138,2 +147,64 @@ export function runtimeInfo(row: Workspace) {
  
 +// Only use the persisted Workspace storage request. A host filesystem's
 +// statfs capacity is unrelated to this request (and local-path may not quota it).
@@ -329,18 +397,53 @@ index d4f2754cff..c1dc8815d6 100644
 +  };
 +}
 +
++type ProtocolState = 'disabled' | 'pending' | 'missing-ssh-key' | 'configured-unverified';
++
++/**
++ * RC v0.67.1's public Workspace spec controls both SDK listeners and optional
++ * SSH. Status records control-plane Secret provisioning, not gateway health.
++ * Report only a fixed capability enum. Never return endpoints, token/Secret
++ * names, keys, references, or imply that credentials can already be obtained.
++ */
++export function connectionInfo(row: Workspace) {
++  const phase = runtimeInfo(row).phase;
++  const enabled = row.spec.dataPlane?.enabled === true;
++  const ssh = row.spec.dataPlane?.ssh;
++  const hasSshKeys = !!(ssh?.authorizedKeys?.length || ssh?.authorizedKeysSecretRefs?.length);
++  const provisioned =
++    phase === 'running' &&
++    typeof row.status?.dataPlane?.accessTokenSecretName === 'string' &&
++    row.status.dataPlane.accessTokenSecretName.length > 0;
++
++  const sdk: ProtocolState = !enabled
++    ? 'disabled'
++    : provisioned
++      ? 'configured-unverified'
++      : 'pending';
++  const sshState: ProtocolState =
++    !enabled || ssh?.enabled !== true
++      ? 'disabled'
++      : !hasSshKeys
++        ? 'missing-ssh-key'
++        : provisioned
++          ? 'configured-unverified'
++          : 'pending';
++
++  return { phase, protocols: { e2b: sdk, opensandbox: sdk, ssh: sshState } };
++}
++
  export class WorkspaceClient {
-@@ -266,3 +297,4 @@ export class WorkspaceClient {
+@@ -266,3 +337,4 @@ export class WorkspaceClient {
          runtimeInfo(row).phase !== 'suspended' ||
 -        runtimeInfo(row).spec.storageGiB !== spec.storageGiB)
 +        runtimeInfo(row).spec.storageGiB !== spec.storageGiB ||
 +        requestedGiB(row.spec.storage?.size) !== spec.storageGiB)
      )
 diff --git a/locales/en-US/setting.json b/locales/en-US/setting.json
-index d2a6bbf33a..7d16a58452 100644
+index d2a6bbf33a..761c920b1a 100644
 --- a/locales/en-US/setting.json
 +++ b/locales/en-US/setting.json
-@@ -676,2 +676,13 @@
+@@ -676,2 +676,21 @@
    "devices.activity.runningTopics.title": "Running topics",
 +  "devices.rc.connectTitle": "RC Gateway connection",
 +  "devices.rc.connectHint": "This computer connects to your own LobeHub Gateway. Use the Terminal tab to open a session; a sleeping computer will wake first.",
@@ -353,12 +456,20 @@ index d2a6bbf33a..7d16a58452 100644
 +  "devices.rc.resizeNone": "No configured profile matches the existing home storage request. Disk resizing is not supported.",
 +  "devices.rc.resizeSuspendFirst": "Suspend this computer and wait for suspension before applying a new resource profile.",
 +  "devices.rc.retry": "Retry",
++  "devices.rc.protocolTitle": "RC Data Plane protocols",
++  "devices.rc.protocolDisabled": "Disabled",
++  "devices.rc.protocolPending": "Configured; awaiting workspace readiness",
++  "devices.rc.protocolMissingKey": "SSH access key not configured",
++  "devices.rc.protocolConfigured": "Configured; connectivity unverified",
++  "devices.rc.protocolUnavailable": "Could not verify protocol configuration.",
++  "devices.rc.protocolLoading": "Checking protocol configuration…",
++  "devices.rc.protocolHint": "RC Gateway, SPIFFE identities and endpoint connectivity require operator setup and verification. These statuses do not provide connection credentials.",
    "devices.rc.agent": "Select a personal agent",
 diff --git a/locales/zh-CN/setting.json b/locales/zh-CN/setting.json
-index b3948c74e4..c71e2f1afb 100644
+index b3948c74e4..80b97b5112 100644
 --- a/locales/zh-CN/setting.json
 +++ b/locales/zh-CN/setting.json
-@@ -675,2 +675,13 @@
+@@ -675,2 +675,21 @@
    "devices.activity.runningTopics.title": "运行中的话题",
 +  "devices.rc.connectTitle": "RC Gateway 连接",
 +  "devices.rc.connectHint": "此电脑连接到自部署 LobeHub Gateway。可在终端页打开会话，休眠的电脑会先唤醒。",
@@ -371,12 +482,20 @@ index b3948c74e4..c71e2f1afb 100644
 +  "devices.rc.resizeNone": "没有主目录申请容量相同的规格。不支持调整磁盘容量。",
 +  "devices.rc.resizeSuspendFirst": "请先暂停电脑并等待暂停完成，再应用新的资源规格。",
 +  "devices.rc.retry": "重试",
++  "devices.rc.protocolTitle": "RC Data Plane 协议",
++  "devices.rc.protocolDisabled": "未启用",
++  "devices.rc.protocolPending": "已配置；等待工作区就绪",
++  "devices.rc.protocolMissingKey": "未配置 SSH 访问公钥",
++  "devices.rc.protocolConfigured": "已配置；尚未验证连接",
++  "devices.rc.protocolUnavailable": "无法核实协议配置。",
++  "devices.rc.protocolLoading": "正在检查协议配置…",
++  "devices.rc.protocolHint": "RC Gateway、SPIFFE 身份及端点连通性需要管理员配置和验证。此处状态不提供连接凭据。",
    "devices.rc.agent": "选择个人 Agent",
 diff --git a/packages/locales/src/default/setting.ts b/packages/locales/src/default/setting.ts
-index c993f6ee92..cb7601dd87 100644
+index c993f6ee92..eb9d9bf765 100644
 --- a/packages/locales/src/default/setting.ts
 +++ b/packages/locales/src/default/setting.ts
-@@ -22,2 +22,17 @@ export default {
+@@ -22,2 +22,26 @@ export default {
    'connectorMarket.source': 'Source',
 +  'devices.rc.connectTitle': 'RC Gateway connection',
 +  'devices.rc.connectHint':
@@ -393,14 +512,23 @@ index c993f6ee92..cb7601dd87 100644
 +  'devices.rc.resizeSuspendFirst':
 +    'Suspend this computer and wait for suspension before applying a new resource profile.',
 +  'devices.rc.retry': 'Retry',
++  'devices.rc.protocolTitle': 'RC Data Plane protocols',
++  'devices.rc.protocolDisabled': 'Disabled',
++  'devices.rc.protocolPending': 'Configured; awaiting workspace readiness',
++  'devices.rc.protocolMissingKey': 'SSH access key not configured',
++  'devices.rc.protocolConfigured': 'Configured; connectivity unverified',
++  'devices.rc.protocolUnavailable': 'Could not verify protocol configuration.',
++  'devices.rc.protocolLoading': 'Checking protocol configuration…',
++  'devices.rc.protocolHint':
++    'RC Gateway, SPIFFE identities and endpoint connectivity require operator setup and verification. These statuses do not provide connection credentials.',
    'devices.rc.agent': 'Select a personal agent',
-@@ -25,3 +40,4 @@ export default {
+@@ -25,3 +49,4 @@ export default {
    'devices.rc.blocked': 'Could not check activity. Refresh and retry.',
 -  'devices.rc.bound': 'Unbind this computer from its current agent before reassigning or destroying it.',
 +  'devices.rc.bound':
 +    'Unbind this computer from its current agent before reassigning or destroying it.',
    'devices.rc.boundTo': 'Bound to {{agent}}',
-@@ -32,13 +48,19 @@ export default {
+@@ -32,13 +57,19 @@ export default {
    'devices.rc.createBind': 'Create and bind',
 -  'devices.rc.createHelp': 'Create a persistent computer and bind it to the selected personal agent.',
 +  'devices.rc.createHelp':
@@ -437,10 +565,10 @@ index 973aacc525..1c5b66f9da 100644
    from: number;
 diff --git a/src/business/client/features/ManagedDeviceConnectTab.test.tsx b/src/business/client/features/ManagedDeviceConnectTab.test.tsx
 new file mode 100644
-index 0000000000..bb76d0d0e8
+index 0000000000..ff404ede57
 --- /dev/null
 +++ b/src/business/client/features/ManagedDeviceConnectTab.test.tsx
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,101 @@
 +import type { DeviceListItem } from '@lobechat/types';
 +import { fireEvent, render, renderHook, screen } from '@testing-library/react';
 +import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -448,8 +576,16 @@ index 0000000000..bb76d0d0e8
 +import ManagedDeviceConnectTab, { useHasManagedDeviceConnectTab } from './ManagedDeviceConnectTab';
 +
 +const id = 'rc-' + 'a'.repeat(32);
-+const fixture = vi.hoisted(() => ({ registrations: [] as string[] }));
++const fixture = vi.hoisted(() => ({
++  registrations: [] as string[],
++  connection: {
++    data: { protocols: { ssh: 'disabled', e2b: 'pending', opensandbox: 'configured-unverified' } },
++    error: undefined as unknown,
++  },
++  mutate: vi.fn(),
++}));
 +vi.mock('./RcComputer', () => ({
++  useRcConnectionInfo: () => ({ ...fixture.connection, mutate: fixture.mutate }),
 +  useRcProfiles: (enabled: boolean) =>
 +    enabled ? { registrations: fixture.registrations } : undefined,
 +}));
@@ -478,6 +614,8 @@ index 0000000000..bb76d0d0e8
 +
 +beforeEach(() => {
 +  fixture.registrations = [id];
++  fixture.connection.error = undefined;
++  fixture.mutate.mockReset();
 +});
 +
 +describe('RC connection tab', () => {
@@ -502,8 +640,22 @@ index 0000000000..bb76d0d0e8
 +    const open = vi.fn();
 +    render(<ManagedDeviceConnectTab device={device()} onOpenTerminal={open} />);
 +    expect(screen.getByText('devices.rc.connectNoDataPlane')).toBeInTheDocument();
++    for (const label of ['SSH', 'E2B', 'OpenSandbox'])
++      expect(screen.getByText(label)).toBeInTheDocument();
++    expect(screen.getByText('devices.rc.protocolDisabled')).toBeInTheDocument();
++    expect(screen.getByText('devices.rc.protocolPending')).toBeInTheDocument();
++    expect(screen.getByText('devices.rc.protocolConfigured')).toBeInTheDocument();
 +    fireEvent.click(screen.getByRole('button', { name: 'devices.detail.tabs.terminal' }));
 +    expect(open).toHaveBeenCalledOnce();
++  });
++
++  it('hides cached protocol metadata when verification fails and offers a retry', () => {
++    fixture.connection.error = new Error('unavailable');
++    render(<ManagedDeviceConnectTab device={device()} onOpenTerminal={vi.fn()} />);
++    expect(screen.queryByText('devices.rc.protocolConfigured')).not.toBeInTheDocument();
++    expect(screen.getByText('devices.rc.protocolUnavailable')).toBeInTheDocument();
++    fireEvent.click(screen.getByRole('button', { name: 'devices.rc.retry' }));
++    expect(fixture.mutate).toHaveBeenCalledOnce();
 +  });
 +
 +  it('does not open a terminal on a device being deleted', () => {
@@ -519,10 +671,10 @@ index 0000000000..bb76d0d0e8
 +  });
 +});
 diff --git a/src/business/client/features/ManagedDeviceConnectTab.tsx b/src/business/client/features/ManagedDeviceConnectTab.tsx
-index 03efb0deea..bef8b05aab 100644
+index 03efb0deea..ee506cc896 100644
 --- a/src/business/client/features/ManagedDeviceConnectTab.tsx
 +++ b/src/business/client/features/ManagedDeviceConnectTab.tsx
-@@ -3,25 +3,65 @@
+@@ -3,25 +3,104 @@
  import type { DeviceListItem } from '@lobechat/types';
 +import { Button, Flexbox, Text } from '@lobehub/ui';
  import { memo } from 'react';
@@ -533,7 +685,7 @@ index 03efb0deea..bef8b05aab 100644
 +  managedStatusLabelKey,
 +} from '@/features/DeviceManager/managedDeviceStatus';
 +
-+import { useRcProfiles } from './RcComputer';
++import { useRcConnectionInfo, useRcProfiles } from './RcComputer';
  
  export interface ManagedDeviceConnectTabProps {
 -  /** The managed cloud device opened in the detail page. */
@@ -573,6 +725,14 @@ index 03efb0deea..bef8b05aab 100644
 +const ManagedDeviceConnectTab = memo<ManagedDeviceConnectTabProps>(({ device, onOpenTerminal }) => {
 +  const { t } = useTranslation('setting');
 +  const status = getManagedDeviceStatus(device);
++  const connection = useRcConnectionInfo(device.deviceId);
++  const protocols = connection.error ? undefined : connection.data?.protocols;
++  const protocolLabels = {
++    'configured-unverified': 'devices.rc.protocolConfigured',
++    'disabled': 'devices.rc.protocolDisabled',
++    'missing-ssh-key': 'devices.rc.protocolMissingKey',
++    'pending': 'devices.rc.protocolPending',
++  } as const;
 +  const available = status !== 'deleting' && status !== 'failed';
 +  return (
 +    <Flexbox gap={12}>
@@ -590,9 +750,40 @@ index 03efb0deea..bef8b05aab 100644
 +      <Button disabled={!available} onClick={onOpenTerminal}>
 +        {t('devices.detail.tabs.terminal')}
 +      </Button>
-+      <Text fontSize={12} type={'secondary'}>
-+        {t('devices.rc.connectNoDataPlane')}
-+      </Text>
++      <Flexbox gap={8}>
++        <Text weight={500}>{t('devices.rc.protocolTitle')}</Text>
++        {connection.error ? (
++          <Flexbox horizontal gap={8} align={'center'} role="alert">
++            <Text type={'secondary'}>{t('devices.rc.protocolUnavailable')}</Text>
++            <Button size={'small'} onClick={() => void connection.mutate()}>
++              {t('devices.rc.retry')}
++            </Button>
++          </Flexbox>
++        ) : !protocols ? (
++          <Text type={'secondary'} role="status">
++            {t('devices.rc.protocolLoading')}
++          </Text>
++        ) : (
++          (
++            [
++              ['SSH', protocols.ssh],
++              ['E2B', protocols.e2b],
++              ['OpenSandbox', protocols.opensandbox],
++            ] as const
++          ).map(([label, state]) => (
++            <Flexbox key={label} horizontal justify={'space-between'} gap={12}>
++              <Text>{label}</Text>
++              <Text type={'secondary'}>{t(protocolLabels[state])}</Text>
++            </Flexbox>
++          ))
++        )}
++        <Text fontSize={12} type={'secondary'}>
++          {t('devices.rc.protocolHint')}
++        </Text>
++        <Text fontSize={12} type={'secondary'}>
++          {t('devices.rc.connectNoDataPlane')}
++        </Text>
++      </Flexbox>
 +    </Flexbox>
 +  );
 +});
@@ -601,10 +792,22 @@ index 03efb0deea..bef8b05aab 100644
 -
  export default ManagedDeviceConnectTab;
 diff --git a/src/business/client/features/RcComputer.tsx b/src/business/client/features/RcComputer.tsx
-index d59e056614..d2502b3fd9 100644
+index d59e056614..e37d2e0d67 100644
 --- a/src/business/client/features/RcComputer.tsx
 +++ b/src/business/client/features/RcComputer.tsx
-@@ -50,2 +50,7 @@ const ComputerForm = ({
+@@ -32,2 +32,11 @@ export const useRcProfiles = (personal: boolean) => {
+ 
++export const useRcConnectionInfo = (deviceId: string) => {
++  const userId = useUserStore(userProfileSelectors.userId);
++  return useSWR(
++    userId && deviceId ? ['rc/connection-info', userId, deviceId] : null,
++    () => client().rcConnectionInfo.query({ deviceId }),
++    { refreshInterval: 5000, revalidateOnMount: true },
++  );
++};
++
+ const ComputerForm = ({
+@@ -50,2 +59,7 @@ const ComputerForm = ({
    );
 +  const resize = useSWR(
 +    device && userId ? ['rc/resize-options', userId, device.deviceId] : null,
@@ -612,7 +815,7 @@ index d59e056614..d2502b3fd9 100644
 +    { refreshInterval: 5000, revalidateOnMount: true },
 +  );
    const active = Boolean(activity.data?.runningTopics.length);
-@@ -62,5 +67,4 @@ const ComputerForm = ({
+@@ -62,5 +76,4 @@ const ComputerForm = ({
    const [confirmDelete, setConfirmDelete] = useState(false);
 -  const choices = Object.entries(options.profiles)
 -    .filter(([, spec]) => !device || spec.storageGiB === device.managedSpec?.storageGiB)
@@ -620,17 +823,17 @@ index d59e056614..d2502b3fd9 100644
 +  const choices = Object.entries(device ? (resize.data?.profiles ?? {}) : options.profiles).map(
 +    ([value, spec]) => ({
        label: (
-@@ -77,3 +81,4 @@ const ComputerForm = ({
+@@ -77,3 +90,4 @@ const ComputerForm = ({
        value,
 -    }));
 +    }),
 +  );
  
-@@ -104,2 +109,3 @@ const ComputerForm = ({
+@@ -104,2 +118,3 @@ const ComputerForm = ({
        void mutate(['rc/profiles', userId]).catch(() => undefined);
 +      void resize.mutate().catch(() => undefined);
        void activity.mutate().catch(() => undefined);
-@@ -183,3 +189,10 @@ const ComputerForm = ({
+@@ -183,3 +198,10 @@ const ComputerForm = ({
      );
 -  const suspended = device?.managedPhase === 'suspended';
 +  const phase = resize.data?.phase ?? device?.managedPhase;
@@ -642,7 +845,7 @@ index d59e056614..d2502b3fd9 100644
 +    !resize.isValidating &&
 +    choices.some((choice) => choice.value === profile);
    return (
-@@ -237,3 +250,38 @@ const ComputerForm = ({
+@@ -237,3 +259,38 @@ const ComputerForm = ({
        )}
 -      {(!device || suspended) && (
 +      {device && (
@@ -682,21 +885,21 @@ index d59e056614..d2502b3fd9 100644
 +      )}
 +      {(!device || (resize.data && !resize.error && choices.length > 0)) && (
          <Flexbox gap={4}>
-@@ -241,2 +289,3 @@ const ComputerForm = ({
+@@ -241,2 +298,3 @@ const ComputerForm = ({
              aria-label={t('devices.rc.resources')}
 +            disabled={!!device && (!suspended || resize.isValidating)}
              options={choices}
-@@ -247,3 +296,3 @@ const ComputerForm = ({
+@@ -247,3 +305,3 @@ const ComputerForm = ({
            />
 -          <small>{t('devices.rc.storageHint', { docker: options.dockerGiB })}</small>
 +          {!device && <small>{t('devices.rc.storageHint', { docker: options.dockerGiB })}</small>}
          </Flexbox>
-@@ -277,3 +326,3 @@ const ComputerForm = ({
+@@ -277,3 +335,3 @@ const ComputerForm = ({
              <Button
 -              disabled={busy || blocked || !profile}
 +              disabled={busy || blocked || !canResize}
                onClick={() =>
-@@ -291,3 +340,3 @@ const ComputerForm = ({
+@@ -291,3 +349,3 @@ const ComputerForm = ({
            )}
 -          {suspended || device.managedPhase === 'failed' ? (
 +          {suspended || phase === 'failed' ? (

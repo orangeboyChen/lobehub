@@ -20,7 +20,15 @@ The original owner and active-work checks still run at mutation time.
 
 The RC **Connect** tab reports Gateway presence and opens the existing authorized Terminal tab
 (which requests wake if needed). The integration does not implement the proprietary Cloud Data
-Plane or desktop streaming API. An official packaged client that calls Cloud-only procedures
+Plane or desktop streaming API. The owner-only `device.rcConnectionInfo` query reports native
+RC SSH, E2B (envd), and OpenSandbox (execd) configuration status, based on the Workspace
+spec/current controller generation. It returns no keys, token values, Secret names or
+connection endpoints. Even a reconciled Workspace is labelled **configured, connectivity
+unverified** rather than reachable. The optional native RC Data Plane is distinct from the
+LobeHub device Gateway. It needs its own operator-configured RC Gateway, SPIFFE/SPIRE
+identity and mTLS setup, client authentication, and endpoint health checks; SSH also
+requires separate authorized keys. No access is enabled or exposed by this patch.
+See the pinned [RC v0.67.1 Data Plane guide](https://github.com/nekomeowww/rc/blob/v0.67.1/docs/content/en/guide/connect/data-plane.md). An official packaged client that calls Cloud-only procedures
 must use the patched web interface or be adapted separately.
 
 Hardware and monitoring report the configured home-volume request in GiB, with Docker's
