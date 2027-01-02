@@ -736,11 +736,17 @@ index 0000000000..80e7bc82ca
 +}
 diff --git a/apps/server/src/services/rc/workspace.test.ts b/apps/server/src/services/rc/workspace.test.ts
 new file mode 100644
-index 0000000000..c83ccf31a4
+index 0000000000..9818c317ea
 --- /dev/null
 +++ b/apps/server/src/services/rc/workspace.test.ts
-@@ -0,0 +1,253 @@
+@@ -0,0 +1,361 @@
 +import assert from 'node:assert/strict';
++import { execFile } from 'node:child_process';
++import { mkdtemp, rm, writeFile } from 'node:fs/promises';
++import { createServer } from 'node:net';
++import { tmpdir } from 'node:os';
++import { join } from 'node:path';
++import { promisify } from 'node:util';
 +import { test } from 'vitest';
 +
 +import { KubeApiError } from './kubernetes';
@@ -775,11 +781,12 @@ index 0000000000..c83ccf31a4
 +function fixture(
 +  failSecret = false,
 +  controller?: (row: Workspace, method: string) => void | false,
++  overrides: Partial<typeof config> & { idleTimeoutSeconds?: number } = {},
 +) {
 +  const calls: { path: string; method: string; body: any }[] = [];
 +  let row: Workspace;
 +  const client = new WorkspaceClient(
-+    config,
++    { ...config, ...overrides },
 +    async <T>(path: string, method = 'GET', body?: any) => {
 +      calls.push({ body, method, path });
 +      if (body?.kind === 'Workspace') {
@@ -993,12 +1000,113 @@ index 0000000000..c83ccf31a4
 +    );
 +  }
 +});
++
++const pinned = { image: 'registry.example.invalid/runner@sha256:' + 'a'.repeat(64) };
++
++test('manual by default, never emit a timeout without the managed activity command', async () => {
++  for (const idleTimeoutSeconds of [undefined, 0]) {
++    const { calls, client } = fixture(false, undefined, { idleTimeoutSeconds });
++    await client.create('alice', id, 'small');
++    const spec = calls[0].body.spec;
++    assert.ok(!Object.hasOwn(spec, 'idleTimeout'));
++    assert.equal(
++      spec.services[0].env.some(
++        (e: { name: string }) => e.name === 'LOBEHUB_DEVICE_ACTIVITY_COMMAND',
++      ),
++      false,
++    );
++    assert.deepEqual(spec.services[0].command, ['lh', 'connect', '--managed']);
++  }
++  for (const idleTimeoutSeconds of [null, true, '600', -1, 1, 30, 300, 599, 600.5, 604801]) {
++    assert.throws(
++      () => readConfig(JSON.stringify({ ...config, ...pinned, idleTimeoutSeconds })),
++      /idleTimeout/,
++    );
++  }
++  assert.throws(() => readConfig(JSON.stringify({ ...config, idleTimeoutSeconds: 900 })), /digest/);
++});
++
++test('pair the RC duration with managed activity and preserve it across wake and resize', async () => {
++  const { calls, client } = fixture(false, undefined, { ...pinned, idleTimeoutSeconds: 900 });
++  await client.create('alice', id, 'small');
++  const spec = calls[0].body.spec;
++  assert.equal(spec.idleTimeout, '900s');
++  assert.equal(spec.deleteAfterSuspended, undefined);
++  const service = spec.services[0];
++  const activity = service.env.filter(
++    (e: { name: string }) => e.name === 'LOBEHUB_DEVICE_ACTIVITY_COMMAND',
++  );
++  assert.equal(activity.length, 1);
++  assert.deepEqual(JSON.parse(activity[0].value), ['/opt/rc/bin/rc-kube', 'process', 'touch']);
++  assert.deepEqual(service.command.slice(5), JSON.parse(activity[0].value));
++  assert.ok(
++    !spec.services.some((svc: { env: { name: string }[] }) =>
++      svc.env.some((e) => e.name === 'RC_KUBE_SOCKET'),
++    ),
++  );
++  const row = (await client.get('alice', id))!;
++  await client.setState(row, 'Suspended');
++  row.status = {
++    conditions: [{ observedGeneration: 1, reason: 'Suspended', status: 'False', type: 'Ready' }],
++    observedGeneration: 1,
++  };
++  await client.setState(row, 'Suspended', 'medium');
++  await client.setState(row, 'Running');
++  for (const call of calls.filter((c) => c.method === 'PATCH')) {
++    assert.equal(call.body.spec.idleTimeout, undefined);
++    assert.equal(call.body.spec.services, undefined);
++  }
++});
++
++test('resident preflight refuses missing sockets, incompatible CLI and failed touches before connecting', async () => {
++  const { calls, client } = fixture(false, undefined, { ...pinned, idleTimeoutSeconds: 600 });
++  await client.create('alice', id, 'small');
++  const [shell, flag, script, label] = calls[0].body.spec.services[0].command;
++  const dir = await mkdtemp(join(tmpdir(), 'rc-probe-'));
++  const socket = join(dir, 'supervisor.sock');
++  const cli = join(dir, 'lh');
++  const kube = join(dir, 'rc-kube');
++  const server = createServer((conn) => conn.end());
++  try {
++    await writeFile(
++      cli,
++      '#!/bin/sh\nif [ "$1" = --version ]; then echo "$VERSION"; else echo "$@"; fi\n',
++      { mode: 0o700 },
++    );
++    await writeFile(
++      kube,
++      '#!/bin/sh\ntest -S "$RC_KUBE_SOCKET" && test "$*" = "process touch" && test "$ALLOW" = yes\n',
++      { mode: 0o700 },
++    );
++    const run = (version: string, allow: string) =>
++      promisify(execFile)(shell, [flag, script, label, cli, kube, 'process', 'touch'], {
++        // Do not forward the server's ambient credentials into test processes.
++        env: {
++          ALLOW: allow,
++          RC_KUBE_SOCKET: socket,
++          VERSION: version,
++        } as unknown as NodeJS.ProcessEnv,
++        timeout: 2500,
++      });
++    await assert.rejects(run('0.1.136', 'yes'));
++    await new Promise<void>((resolve, reject) =>
++      server.once('error', reject).listen(socket, resolve),
++    );
++    await assert.rejects(run('0.1.135', 'yes'));
++    await assert.rejects(run('0.1.136', 'no'));
++    const { stdout } = await run('0.1.136', 'yes');
++    assert.equal(stdout.trim(), 'connect --managed');
++  } finally {
++    server.close();
++    await rm(dir, { force: true, recursive: true });
++  }
++});
 diff --git a/apps/server/src/services/rc/workspace.ts b/apps/server/src/services/rc/workspace.ts
 new file mode 100644
-index 0000000000..278870af32
+index 0000000000..d4f2754cff
 --- /dev/null
 +++ b/apps/server/src/services/rc/workspace.ts
-@@ -0,0 +1,257 @@
+@@ -0,0 +1,301 @@
 +import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 +
 +import { KubeApiError } from './kubernetes';
@@ -1013,6 +1121,8 @@ index 0000000000..278870af32
 +export type Config = {
 +  dockerGiB: number;
 +  gateway: string;
++  /** Omitted or zero keeps the guest on manual suspension. New Workspaces only. */
++  idleTimeoutSeconds?: number;
 +  image: string;
 +  maxDevices: number;
 +  namespace: string;
@@ -1043,6 +1153,37 @@ index 0000000000..278870af32
 +  body?: unknown,
 +) => Promise<T | undefined>;
 +
++// RC 0.67.1's Linux runner installs @lobehub/cli 0.1.136. The supervisor
++// injects its own binary and passes RC_KUBE_SOCKET to resident services.
++// Keep the probe and the actual reporter on exactly the same argv.
++const activityCommand = ['/opt/rc/bin/rc-kube', 'process', 'touch'];
++const idleStartup = [
++  '/bin/sh',
++  '-ec',
++  [
++    'test -S "${RC_KUBE_SOCKET:?missing RC service socket}"',
++    'test "$("$1" --version)" = "0.1.136"',
++    'cli=$1',
++    'shift',
++    '"$@" > /dev/null',
++    'exec "$cli" connect --managed',
++  ].join('\n'),
++  'lobe-rc-preflight',
++  '/usr/local/bin/lh',
++  ...activityCommand,
++];
++
++function idleSeconds(config: Config) {
++  const seconds = config.idleTimeoutSeconds;
++  if (seconds === undefined || seconds === 0) return 0;
++  // The CLI reports every 30s. Allow several 60s command timeouts with retries.
++  if (!Number.isSafeInteger(seconds) || seconds < 600 || seconds > 604800)
++    throw new Error('RC idleTimeoutSeconds must be zero or an integer from 600 to 604800');
++  if (!/@sha256:[a-f0-9]{64}$/.test(config.image))
++    throw new Error('RC idle suspension requires a digest-pinned Linux runner');
++  return seconds;
++}
++
 +export function readConfig(raw = process.env.LOBE_RC_CONFIG): Config | undefined {
 +  if (!raw) return;
 +  const c: Config = JSON.parse(raw);
@@ -1072,6 +1213,7 @@ index 0000000000..278870af32
 +    if (!/^[a-z0-9-]{1,40}$/.test(name) || ![p.cpuCores, p.memoryGiB, p.storageGiB].every(positive))
 +      throw new Error('Invalid RC profile');
 +  }
++  idleSeconds(c);
 +  return c;
 +}
 +
@@ -1126,6 +1268,7 @@ index 0000000000..278870af32
 +
 +  async create(userId: string, id: string, profile: string) {
 +    const c = this.config;
++    const idle = idleSeconds(c);
 +    const spec = Object.hasOwn(c.profiles, profile) && c.profiles[profile];
 +    if (!spec || !idPattern.test(id)) throw new Error('Invalid device or profile');
 +    const secret = randomBytes(32).toString('hex');
@@ -1150,14 +1293,23 @@ index 0000000000..278870af32
 +          volume: { size: c.dockerGiB + 'Gi', storageClassName: c.storageClass },
 +        },
 +        image: c.image,
++        ...(idle && { idleTimeout: idle + 's' }),
 +        resources: { limits: resources, requests: resources },
 +        runtimeClassName: c.runtimeClass,
 +        services: [
 +          {
 +            name: 'lobehub',
-+            command: ['lh', 'connect', '--managed'],
++            command: idle ? idleStartup : ['lh', 'connect', '--managed'],
 +            workingDirectory: '/home/agent',
 +            env: [
++              ...(idle
++                ? [
++                    {
++                      name: 'LOBEHUB_DEVICE_ACTIVITY_COMMAND',
++                      value: JSON.stringify(activityCommand),
++                    },
++                  ]
++                : []),
 +              { name: 'LOBEHUB_SERVER', value: c.server },
 +              { name: 'LOBEHUB_DEVICE_GATEWAY_URL', value: c.gateway },
 +              { name: 'LOBEHUB_MANAGED_DEVICE_ID', value: id },

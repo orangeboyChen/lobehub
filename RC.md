@@ -54,6 +54,7 @@ and failed registrations too.
 ```json
 {
   "dockerGiB": 12,
+  "idleTimeoutSeconds": 0,
   "gateway": "https://gateway.example.invalid",
   "image": "registry.example.invalid/rc-runner@sha256:0000000000000000000000000000000000000000000000000000000000000000",
   "maxDevices": 2,
@@ -84,6 +85,42 @@ and failed registrations too.
 }
 ```
 
+## Optional idle suspension (experimental)
+
+Leave `idleTimeoutSeconds` absent or set it to **0** for manual control. The provider then omits
+both `spec.idleTimeout` and the activity hook and keeps the original CLI startup command.
+To try automatic suspension in an isolated namespace, set the server's `LOBE_RC_CONFIG.idleTimeoutSeconds`
+to an integer between **600 and 604800**. For example, 1800 requests 30 minutes. Enable this only
+with an audited, digest-pinned Linux runner. Changing configuration affects **new Workspaces only**.
+Resetting the option to zero does not remove a timeout from existing guests. To roll back on those,
+have the administrator remove the CR's idleTimeout using normal change control, keeping the reporter
+until automatic suspension has been disabled.
+
+RC v0.67.1 represents the duration as a string (e.g. `1800s`). A resident service and a Gateway
+connection do not hold the VM awake. The provider sets one service-only environment variable,
+`LOBEHUB_DEVICE_ACTIVITY_COMMAND`, to the JSON argv `["/opt/rc/bin/rc-kube","process","touch"]`.
+The controller injects the Linux executable. The supervisor passes its local Unix endpoint in
+`RC_KUBE_SOCKET`. The guest must never receive a cluster token for this. Activity runs on work start
+and every 30 seconds during CLI-observed work, not on a periodic always-on keepalive. The command can
+time out after 60 seconds with retries after 10 seconds. The 10-minute floor leaves room for retries.
+
+The reference is the RC v0.67.1 Linux runner Dockerfile, its pinned @lobehub/cli 0.1.136 install
+script and the matching CLI release source. At each boot or resume the resident service checks the
+actual Unix socket, verifies the exact CLI version at /usr/local/bin/lh and requires the injected
+rc-kube to successfully report activity to that socket before starting the managed connection.
+Missing or incompatible components keep that guest offline. Check the service logs if this happens.
+Other CLI builds need their own compatibility check before opting in. Never override the command with
+a shell string or synthesize RC_KUBE_SOCKET in the manifest.
+
+**Automatic suspension can interrupt work.** RC makes the idle decision outside the manual
+LobeHub action and its running-topic check. A detached job, a process outside CLI tracking or
+repeated missed touches can outlive the deadline. Keep manual mode for such work. The initial touch
+checks startup, not continuing delivery. Use RC status and CLI diagnostic logs to check activity.
+
+Offline verification covers the CRD shape, CLI parser and activity reporter, a fake control plane,
+and a preflight with a temporary Unix socket and mock executables. It does not certify a deployed
+image, controller, runtime, gateway or storage backend.
+
 ## Acceptance in a disposable namespace
 
 1. Check disabled and unauthorized accounts, and reject workspace or API-key management calls.
@@ -110,3 +147,16 @@ and failed registrations too.
 
 CI runs the RC tests against a fake Kubernetes API after the patch series is applied.
 No credentials, live control plane or production deployment are required.
+
+## Idle acceptance gate in an isolated test environment
+
+1. Start with a disposable, digest-pinned runner, RC 0.67.1 and a 600-second opt-in. Check the
+   effective CR, socket, managed service version, successful initial touch and Gateway registration.
+   Break the socket in a fixture and confirm the service refuses to connect.
+2. Run a real foreground agent job for more than two deadlines. Confirm ongoing work advances RC
+   activity and the computer remains available. Stop the task; close active tunnels and terminals.
+3. Leave the CLI connected but idle for the deadline plus reconciliation time. Verify RC suspends it,
+   the guest exits and its PVCs remain. Trigger new work through the Device Gateway, verify JWT
+   renewal, reconnection and execution, then compare home file hashes and Docker cache hits.
+4. Repeat after resume to check the reporter is back. Keep the default manual policy until the above
+   checks have passed for the exact installed image and controller.
