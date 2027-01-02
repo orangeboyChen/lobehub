@@ -1,0 +1,1075 @@
+diff --git a/apps/server/src/routers/lambda/device/index.procedures.test.ts b/apps/server/src/routers/lambda/device/index.procedures.test.ts
+index e38ba746f2..bba9ddff56 100644
+--- a/apps/server/src/routers/lambda/device/index.procedures.test.ts
++++ b/apps/server/src/routers/lambda/device/index.procedures.test.ts
+@@ -107,2 +107,7 @@ function expected(): Array<
+     ['pushGitBranch', 'mutation', 12],
++    ['rcConnectionInfo', 'query', 13],
++    ['rcCreate', 'mutation', 13],
++    ['rcManage', 'mutation', 13],
++    ['rcProfiles', 'query', 11],
++    ['rcResizeOptions', 'query', 13],
+     ['readExternalAssetForPublish', 'query', 15],
+diff --git a/apps/server/src/routers/lambda/device/rc.ts b/apps/server/src/routers/lambda/device/rc.ts
+index 36f4d7b0ee..1fb3000de7 100644
+--- a/apps/server/src/routers/lambda/device/rc.ts
++++ b/apps/server/src/routers/lambda/device/rc.ts
+@@ -12,3 +12,3 @@ import { deviceGateway } from '@/server/services/deviceGateway';
+ import { createComputer, personalClient, requireDevice } from '@/server/services/rc';
+-import { idPattern } from '@/server/services/rc/workspace';
++import { connectionInfo, idPattern, resizeOptions } from '@/server/services/rc/workspace';
+ 
+@@ -62,2 +62,18 @@ export const rcProcedures = {
+   }),
++  rcConnectionInfo: session
++    .input(z.object({ deviceId: id }).strict())
++    .query(async ({ ctx, input }) => {
++      const client = await requireDevice(ctx.serverDB, ctx, input.deviceId);
++      const row = await client.get(ctx.userId, input.deviceId);
++      if (!row) throw new TRPCError({ code: 'NOT_FOUND' });
++      return connectionInfo(row);
++    }),
++  rcResizeOptions: session
++    .input(z.object({ deviceId: id }).strict())
++    .query(async ({ ctx, input }) => {
++      const client = await requireDevice(ctx.serverDB, ctx, input.deviceId);
++      const row = await client.get(ctx.userId, input.deviceId);
++      if (!row) throw new TRPCError({ code: 'NOT_FOUND' });
++      return resizeOptions(row, client.config);
++    }),
+   rcCreate: session
+diff --git a/apps/server/src/routers/lambda/deviceMetric.ts b/apps/server/src/routers/lambda/deviceMetric.ts
+index bbff550e43..c3772a78a5 100644
+--- a/apps/server/src/routers/lambda/deviceMetric.ts
++++ b/apps/server/src/routers/lambda/deviceMetric.ts
+@@ -15,2 +15,4 @@ import { serverDatabase } from '@/libs/trpc/lambda/middleware';
+ import { deviceGateway } from '@/server/services/deviceGateway';
++import { readRcStorageAllocation } from '@/server/services/rc';
++import { applyRcDiskAllocation } from '@/server/services/rc/storageMetrics';
+ 
+@@ -94,12 +96,19 @@ export const deviceMetricRouter = router({
+       const latest = samples.at(-1);
++      const rcStorage = workspaceId
++        ? undefined
++        : await readRcStorageAllocation(ctx.serverDB, ctx.userId, input.deviceId);
++      const points = bucketDeviceMetrics(samples, { bucketMs, from, to });
+ 
+-      return {
+-        bucketMs,
+-        cpuCount: latest?.cpuCount ?? null,
+-        diskTotalBytes: samples.findLast((s) => s.diskTotalBytes)?.diskTotalBytes ?? null,
+-        from,
+-        memoryTotalBytes: latest?.memoryTotalBytes ?? null,
+-        points: bucketDeviceMetrics(samples, { bucketMs, from, to }),
+-        to,
+-      };
++      return applyRcDiskAllocation(
++        {
++          bucketMs,
++          cpuCount: latest?.cpuCount ?? null,
++          diskTotalBytes: samples.findLast((s) => s.diskTotalBytes)?.diskTotalBytes ?? null,
++          from,
++          memoryTotalBytes: latest?.memoryTotalBytes ?? null,
++          points,
++          to,
++        },
++        rcStorage,
++      );
+     }),
+diff --git a/apps/server/src/services/rc/index.ts b/apps/server/src/services/rc/index.ts
+index cc49ec2266..35e39258d2 100644
+--- a/apps/server/src/services/rc/index.ts
++++ b/apps/server/src/services/rc/index.ts
+@@ -21,3 +21,10 @@ import { signManagedDeviceToken } from '@/libs/trpc/utils/internalJwt';
+ import { kubeRequest } from './kubernetes';
+-import { canIssue, idPattern, readConfig, runtimeInfo, WorkspaceClient } from './workspace';
++import {
++  canIssue,
++  idPattern,
++  readConfig,
++  requestedGiB,
++  runtimeInfo,
++  WorkspaceClient,
++} from './workspace';
+ 
+@@ -40,32 +47,43 @@ function owned(userId: string) {
+ 
+-export async function requireDevice(db: LobeChatDatabase, scope: ManagedDeviceScope, id: string) {
+-  const client = personalClient(scope);
+-  if (client && idPattern.test(id)) {
+-    const [device] = await db
+-      .select({ id: devices.id })
+-      .from(devices)
+-      .where(
+-        and(
+-          owned(scope.userId),
+-          eq(devices.deviceId, id),
+-          exists(
+-            db
+-              .select({ id: environmentInstances.id })
+-              .from(environmentInstances)
+-              .innerJoin(environments, eq(environmentInstances.environmentId, environments.id))
+-              .where(
+-                and(
+-                  eq(environments.userId, scope.userId),
+-                  isNull(environments.workspaceId),
+-                  eq(environmentInstances.kind, 'cluster'),
+-                  eq(environmentInstances.provider, MANAGED_CLOUD_CLUSTER_PROVIDER_V1),
+-                  eq(environmentInstances.providerScope, client.config.namespace),
+-                  eq(environmentInstances.providerResourceId, id),
+-                ),
++async function findRcRegistration(
++  db: LobeChatDatabase,
++  userId: string,
++  id: string,
++  providerScope?: string,
++) {
++  if (!idPattern.test(id)) return;
++  const [device] = await db
++    .select({ id: devices.id })
++    .from(devices)
++    .where(
++      and(
++        owned(userId),
++        eq(devices.deviceId, id),
++        exists(
++          db
++            .select({ id: environmentInstances.id })
++            .from(environmentInstances)
++            .innerJoin(environments, eq(environmentInstances.environmentId, environments.id))
++            .where(
++              and(
++                eq(environments.userId, userId),
++                isNull(environments.workspaceId),
++                eq(environmentInstances.kind, 'cluster'),
++                eq(environmentInstances.provider, MANAGED_CLOUD_CLUSTER_PROVIDER_V1),
++                providerScope === undefined
++                  ? undefined
++                  : eq(environmentInstances.providerScope, providerScope),
++                eq(environmentInstances.providerResourceId, id),
+               ),
+-          ),
++            ),
+         ),
+-      );
+-    if (device) return client;
+-  }
++      ),
++    );
++  return device;
++}
++
++export async function requireDevice(db: LobeChatDatabase, scope: ManagedDeviceScope, id: string) {
++  const client = personalClient(scope);
++  if (client && (await findRcRegistration(db, scope.userId, id, client.config.namespace)))
++    return client;
+   throw new TRPCError({ code: 'NOT_FOUND' });
+@@ -73,2 +91,25 @@ export async function requireDevice(db: LobeChatDatabase, scope: ManagedDeviceSc
+ 
++/**
++ * undefined means an ordinary device; null capacity means an RC registration
++ * whose requested home size cannot be verified. Never substitute node metrics.
++ * Call only after the metrics route has resolved the caller's personal row.
++ */
++export async function readRcStorageAllocation(
++  db: LobeChatDatabase,
++  userId: string,
++  id: string,
++): Promise<{ capacityBytes: number | null } | undefined> {
++  if (!(await findRcRegistration(db, userId, id))) return;
++  let capacityBytes: number | null = null;
++  try {
++    const client = await requireDevice(db, { userId }, id);
++    const row = await client.get(userId, id);
++    const size = requestedGiB(row?.spec.storage?.size);
++    if (size !== null) capacityBytes = size * 1024 ** 3;
++  } catch {
++    // Missing/disabled control plane or an ownership mismatch is not a disk size.
++  }
++  return { capacityBytes };
++}
++
+ export async function createComputer(
+diff --git a/apps/server/src/services/rc/storageMetrics.test.ts b/apps/server/src/services/rc/storageMetrics.test.ts
+new file mode 100644
+index 0000000000..0306c78aa4
+--- /dev/null
++++ b/apps/server/src/services/rc/storageMetrics.test.ts
+@@ -0,0 +1,48 @@
++import type { DeviceMetricSeries } from '@lobechat/types';
++import { describe, expect, it } from 'vitest';
++
++import { applyRcDiskAllocation } from './storageMetrics';
++
++const series: DeviceMetricSeries = {
++  bucketMs: 60_000,
++  cpuCount: 1,
++  diskTotalBytes: 500_000_000_000,
++  from: 0,
++  memoryTotalBytes: 2 * 1024 ** 3,
++  points: [
++    {
++      connected: true,
++      cpuPercent: 25,
++      diskPercent: 85,
++      diskUsedBytes: 425_000_000_000,
++      load1: 0.5,
++      memoryPercent: 42,
++      memoryUsedBytes: 123,
++      observedAt: 60_000,
++    },
++  ],
++  to: 120_000,
++};
++
++describe('RC disk capacity metrics', () => {
++  it('only changes known RC registrations, not ordinary device metrics', () => {
++    expect(applyRcDiskAllocation(series)).toBe(series);
++  });
++
++  it('shows the requested capacity and hides host usage, keeping CPU and memory unchanged', () => {
++    expect(applyRcDiskAllocation(series, { capacityBytes: 20 * 1024 ** 3 })).toEqual({
++      ...series,
++      diskCapacityKind: 'requested-home',
++      diskTotalBytes: 20 * 1024 ** 3,
++      points: [{ ...series.points[0], diskPercent: null, diskUsedBytes: null }],
++    });
++    expect(series.points[0].diskPercent).toBe(85);
++  });
++
++  it('does not fall back to node capacity when the RC allocation is unavailable', () => {
++    const result = applyRcDiskAllocation(series, { capacityBytes: null });
++    expect(result.diskCapacityKind).toBe('requested-home');
++    expect(result.diskTotalBytes).toBeNull();
++    expect(result.points[0].diskUsedBytes).toBeNull();
++  });
++});
+diff --git a/apps/server/src/services/rc/storageMetrics.ts b/apps/server/src/services/rc/storageMetrics.ts
+new file mode 100644
+index 0000000000..146bb75a0a
+--- /dev/null
++++ b/apps/server/src/services/rc/storageMetrics.ts
+@@ -0,0 +1,19 @@
++import type { DeviceMetricSeries } from '@lobechat/types';
++
++/**
++ * Keep ordinary device reports untouched. RC local-path statfs values and
++ * percentages can describe a shared node filesystem, not the requested PVC.
++ * Do not splice host usage into a configured allocation or invent a percentage.
++ */
++export function applyRcDiskAllocation(
++  series: DeviceMetricSeries,
++  rcStorage?: { capacityBytes: number | null },
++): DeviceMetricSeries {
++  if (!rcStorage) return series;
++  return {
++    ...series,
++    diskCapacityKind: 'requested-home',
++    diskTotalBytes: rcStorage.capacityBytes,
++    points: series.points.map((point) => ({ ...point, diskPercent: null, diskUsedBytes: null })),
++  };
++}
+diff --git a/apps/server/src/services/rc/workspace.test.ts b/apps/server/src/services/rc/workspace.test.ts
+index 9818c317ea..7a80a51d4e 100644
+--- a/apps/server/src/services/rc/workspace.test.ts
++++ b/apps/server/src/services/rc/workspace.test.ts
+@@ -13,2 +13,3 @@ import {
+   canIssue,
++  connectionInfo,
+   idPattern,
+@@ -16,2 +17,4 @@ import {
+   runtimeInfo,
++  requestedGiB,
++  resizeOptions,
+   WorkspaceClient,
+@@ -361 +364,66 @@ test('resident preflight refuses missing sockets, incompatible CLI and failed to
+ });
++
++test('resize choices reflect the existing requested home and Docker volumes, not live filesystem size or mutable list cache', async () => {
++  const { client } = fixture();
++  await client.create('alice', id, 'small');
++  const row = (await client.get('alice', id))!;
++  const options = resizeOptions(row, client.config);
++  assert.equal(options.current.storageGiB, 20);
++  assert.equal(options.dockerGiB, 12);
++  assert.deepEqual(Object.keys(options.profiles), ['small', 'medium']);
++  row.spec.storage!.size = '40Gi';
++  assert.deepEqual(resizeOptions(row, client.config).profiles, {});
++  row.spec.storage!.size = 'invalid';
++  assert.equal(resizeOptions(row, client.config).current.storageGiB, null);
++  assert.equal(requestedGiB('465.9Gi'), null);
++  assert.equal(requestedGiB('9007199254740991Gi'), null);
++});
++
++test('RC protocol metadata distinguishes defaults, pending reconciliation and configured-but-unverified listeners', async () => {
++  const { client } = fixture();
++  await client.create('alice', id, 'small');
++  const row = (await client.get('alice', id))!;
++  row.status = {
++    conditions: [{ observedGeneration: 1, status: 'True', type: 'Ready' }],
++    dataPlane: { accessTokenSecretName: 'private-token-name' },
++    observedGeneration: 1,
++  };
++  assert.deepEqual(connectionInfo(row).protocols, {
++    e2b: 'disabled',
++    opensandbox: 'disabled',
++    ssh: 'disabled',
++  });
++
++  row.spec.dataPlane = { enabled: true, ssh: { enabled: true } };
++  row.status.observedGeneration = 0;
++  assert.deepEqual(connectionInfo(row).protocols, {
++    e2b: 'pending',
++    opensandbox: 'pending',
++    ssh: 'missing-ssh-key',
++  });
++
++  row.status.observedGeneration = 1;
++  row.spec.dataPlane.ssh!.authorizedKeys = ['private-key-metadata-placeholder'];
++  const info = connectionInfo(row);
++  assert.deepEqual(info.protocols, {
++    e2b: 'configured-unverified',
++    opensandbox: 'configured-unverified',
++    ssh: 'configured-unverified',
++  });
++  assert.equal(JSON.stringify(info).includes('private-'), false);
++
++  row.status.dataPlane = undefined;
++  assert.deepEqual(connectionInfo(row).protocols, {
++    e2b: 'pending',
++    opensandbox: 'pending',
++    ssh: 'pending',
++  });
++  row.spec.dataPlane.ssh!.enabled = false;
++  assert.equal(connectionInfo(row).protocols.ssh, 'disabled');
++  row.spec.dataPlane.enabled = false;
++  assert.deepEqual(connectionInfo(row).protocols, {
++    e2b: 'disabled',
++    opensandbox: 'disabled',
++    ssh: 'disabled',
++  });
++});
+diff --git a/apps/server/src/services/rc/workspace.ts b/apps/server/src/services/rc/workspace.ts
+index d4f2754cff..ca3125adaa 100644
+--- a/apps/server/src/services/rc/workspace.ts
++++ b/apps/server/src/services/rc/workspace.ts
+@@ -34,4 +34,13 @@ export type Workspace = {
+   };
+-  spec: { desiredState: 'Suspended' | 'Running' };
++  spec: {
++    dataPlane?: {
++      enabled?: boolean;
++      ssh?: { enabled?: boolean; authorizedKeys?: string[]; authorizedKeysSecretRefs?: unknown[] };
++    };
++    desiredState: 'Suspended' | 'Running';
++    storage?: { size?: string };
++    docker?: { volume?: { size?: string } };
++  };
+   status?: {
++    dataPlane?: { accessTokenSecretName?: string };
+     conditions?: { type: string; status: string; reason?: string; observedGeneration?: number }[];
+@@ -138,2 +147,64 @@ export function runtimeInfo(row: Workspace) {
+ 
++// Only use the persisted Workspace storage request. A host filesystem's
++// statfs capacity is unrelated to this request (and local-path may not quota it).
++export function requestedGiB(size?: string): number | null {
++  if (typeof size !== 'string' || !/^[1-9][0-9]*Gi$/.test(size)) return null;
++  const value = Number(size.slice(0, -2));
++  return Number.isSafeInteger(value * 1024 ** 3) ? value : null;
++}
++
++export function resizeOptions(row: Workspace, config: Config) {
++  const { phase, spec } = runtimeInfo(row);
++  const storageGiB = requestedGiB(row.spec.storage?.size);
++  const profiles =
++    storageGiB !== null && spec.storageGiB === storageGiB && phase !== 'deleting'
++      ? Object.fromEntries(
++          Object.entries(config.profiles).filter(
++            ([, profile]) => profile.storageGiB === storageGiB,
++          ),
++        )
++      : {};
++  return {
++    current: { ...spec, storageGiB },
++    dockerGiB: requestedGiB(row.spec.docker?.volume?.size),
++    phase,
++    profiles,
++  };
++}
++
++type ProtocolState = 'disabled' | 'pending' | 'missing-ssh-key' | 'configured-unverified';
++
++/**
++ * RC v0.67.1's public Workspace spec controls both SDK listeners and optional
++ * SSH. Status records control-plane Secret provisioning, not gateway health.
++ * Report only a fixed capability enum. Never return endpoints, token/Secret
++ * names, keys, references, or imply that credentials can already be obtained.
++ */
++export function connectionInfo(row: Workspace) {
++  const phase = runtimeInfo(row).phase;
++  const enabled = row.spec.dataPlane?.enabled === true;
++  const ssh = row.spec.dataPlane?.ssh;
++  const hasSshKeys = !!(ssh?.authorizedKeys?.length || ssh?.authorizedKeysSecretRefs?.length);
++  const provisioned =
++    phase === 'running' &&
++    typeof row.status?.dataPlane?.accessTokenSecretName === 'string' &&
++    row.status.dataPlane.accessTokenSecretName.length > 0;
++
++  const sdk: ProtocolState = !enabled
++    ? 'disabled'
++    : provisioned
++      ? 'configured-unverified'
++      : 'pending';
++  const sshState: ProtocolState =
++    !enabled || ssh?.enabled !== true
++      ? 'disabled'
++      : !hasSshKeys
++        ? 'missing-ssh-key'
++        : provisioned
++          ? 'configured-unverified'
++          : 'pending';
++
++  return { phase, protocols: { e2b: sdk, opensandbox: sdk, ssh: sshState } };
++}
++
+ export class WorkspaceClient {
+@@ -266,3 +337,4 @@ export class WorkspaceClient {
+         runtimeInfo(row).phase !== 'suspended' ||
+-        runtimeInfo(row).spec.storageGiB !== spec.storageGiB)
++        runtimeInfo(row).spec.storageGiB !== spec.storageGiB ||
++        requestedGiB(row.spec.storage?.size) !== spec.storageGiB)
+     )
+diff --git a/locales/en-US/setting.json b/locales/en-US/setting.json
+index d2a6bbf33a..761c920b1a 100644
+--- a/locales/en-US/setting.json
++++ b/locales/en-US/setting.json
+@@ -676,2 +676,21 @@
+   "devices.activity.runningTopics.title": "Running topics",
++  "devices.rc.connectTitle": "RC Gateway connection",
++  "devices.rc.connectHint": "This computer connects to your own LobeHub Gateway. Use the Terminal tab to open a session; a sleeping computer will wake first.",
++  "devices.rc.connectNoDataPlane": "The Cloud Data Plane and remote desktop access are not provided by this RC integration.",
++  "devices.rc.currentSpec": "Current configuration: {{spec}}",
++  "devices.rc.homeAllocation": "{{size}} GiB requested for home storage",
++  "devices.rc.resizeOptions": "Resize CPU and memory",
++  "devices.rc.resizeLoadFailed": "Could not load this computer’s resize options.",
++  "devices.rc.resizeLoading": "Checking current computer configuration…",
++  "devices.rc.resizeNone": "No configured profile matches the existing home storage request. Disk resizing is not supported.",
++  "devices.rc.resizeSuspendFirst": "Suspend this computer and wait for suspension before applying a new resource profile.",
++  "devices.rc.retry": "Retry",
++  "devices.rc.protocolTitle": "RC Data Plane protocols",
++  "devices.rc.protocolDisabled": "Disabled",
++  "devices.rc.protocolPending": "Configured; awaiting workspace readiness",
++  "devices.rc.protocolMissingKey": "SSH access key not configured",
++  "devices.rc.protocolConfigured": "Configured; connectivity unverified",
++  "devices.rc.protocolUnavailable": "Could not verify protocol configuration.",
++  "devices.rc.protocolLoading": "Checking protocol configuration…",
++  "devices.rc.protocolHint": "RC Gateway, SPIFFE identities and endpoint connectivity require operator setup and verification. These statuses do not provide connection credentials.",
+   "devices.rc.agent": "Select a personal agent",
+diff --git a/locales/zh-CN/setting.json b/locales/zh-CN/setting.json
+index b3948c74e4..80b97b5112 100644
+--- a/locales/zh-CN/setting.json
++++ b/locales/zh-CN/setting.json
+@@ -675,2 +675,21 @@
+   "devices.activity.runningTopics.title": "运行中的话题",
++  "devices.rc.connectTitle": "RC Gateway 连接",
++  "devices.rc.connectHint": "此电脑连接到自部署 LobeHub Gateway。可在终端页打开会话，休眠的电脑会先唤醒。",
++  "devices.rc.connectNoDataPlane": "当前 RC 集成不提供官方 Cloud Data Plane 或远程桌面连接。",
++  "devices.rc.currentSpec": "当前规格：{{spec}}",
++  "devices.rc.homeAllocation": "主目录申请容量 {{size}} GiB",
++  "devices.rc.resizeOptions": "调整 CPU 和内存",
++  "devices.rc.resizeLoadFailed": "无法加载此电脑的升降配选项。",
++  "devices.rc.resizeLoading": "正在查询当前电脑规格…",
++  "devices.rc.resizeNone": "没有主目录申请容量相同的规格。不支持调整磁盘容量。",
++  "devices.rc.resizeSuspendFirst": "请先暂停电脑并等待暂停完成，再应用新的资源规格。",
++  "devices.rc.retry": "重试",
++  "devices.rc.protocolTitle": "RC Data Plane 协议",
++  "devices.rc.protocolDisabled": "未启用",
++  "devices.rc.protocolPending": "已配置；等待工作区就绪",
++  "devices.rc.protocolMissingKey": "未配置 SSH 访问公钥",
++  "devices.rc.protocolConfigured": "已配置；尚未验证连接",
++  "devices.rc.protocolUnavailable": "无法核实协议配置。",
++  "devices.rc.protocolLoading": "正在检查协议配置…",
++  "devices.rc.protocolHint": "RC Gateway、SPIFFE 身份及端点连通性需要管理员配置和验证。此处状态不提供连接凭据。",
+   "devices.rc.agent": "选择个人 Agent",
+diff --git a/packages/locales/src/default/setting.ts b/packages/locales/src/default/setting.ts
+index c993f6ee92..eb9d9bf765 100644
+--- a/packages/locales/src/default/setting.ts
++++ b/packages/locales/src/default/setting.ts
+@@ -22,2 +22,26 @@ export default {
+   'connectorMarket.source': 'Source',
++  'devices.rc.connectTitle': 'RC Gateway connection',
++  'devices.rc.connectHint':
++    'This computer connects to your own LobeHub Gateway. Use the Terminal tab to open a session; a sleeping computer will wake first.',
++  'devices.rc.connectNoDataPlane':
++    'The Cloud Data Plane and remote desktop access are not provided by this RC integration.',
++  'devices.rc.currentSpec': 'Current configuration: {{spec}}',
++  'devices.rc.homeAllocation': '{{size}} GiB requested for home storage',
++  'devices.rc.resizeOptions': 'Resize CPU and memory',
++  'devices.rc.resizeLoadFailed': 'Could not load this computer’s resize options.',
++  'devices.rc.resizeLoading': 'Checking current computer configuration…',
++  'devices.rc.resizeNone':
++    'No configured profile matches the existing home storage request. Disk resizing is not supported.',
++  'devices.rc.resizeSuspendFirst':
++    'Suspend this computer and wait for suspension before applying a new resource profile.',
++  'devices.rc.retry': 'Retry',
++  'devices.rc.protocolTitle': 'RC Data Plane protocols',
++  'devices.rc.protocolDisabled': 'Disabled',
++  'devices.rc.protocolPending': 'Configured; awaiting workspace readiness',
++  'devices.rc.protocolMissingKey': 'SSH access key not configured',
++  'devices.rc.protocolConfigured': 'Configured; connectivity unverified',
++  'devices.rc.protocolUnavailable': 'Could not verify protocol configuration.',
++  'devices.rc.protocolLoading': 'Checking protocol configuration…',
++  'devices.rc.protocolHint':
++    'RC Gateway, SPIFFE identities and endpoint connectivity require operator setup and verification. These statuses do not provide connection credentials.',
+   'devices.rc.agent': 'Select a personal agent',
+@@ -25,3 +49,4 @@ export default {
+   'devices.rc.blocked': 'Could not check activity. Refresh and retry.',
+-  'devices.rc.bound': 'Unbind this computer from its current agent before reassigning or destroying it.',
++  'devices.rc.bound':
++    'Unbind this computer from its current agent before reassigning or destroying it.',
+   'devices.rc.boundTo': 'Bound to {{agent}}',
+@@ -32,13 +57,19 @@ export default {
+   'devices.rc.createBind': 'Create and bind',
+-  'devices.rc.createHelp': 'Create a persistent computer and bind it to the selected personal agent.',
++  'devices.rc.createHelp':
++    'Create a persistent computer and bind it to the selected personal agent.',
+   'devices.rc.deleting': 'Deletion in progress. Check the status again shortly.',
+   'devices.rc.destroy': 'Destroy permanently',
+-  'devices.rc.destroyWarning': 'Permanently delete this computer, its home directory and Docker data. Enter the full device ID below to confirm.',
++  'devices.rc.destroyWarning':
++    'Permanently delete this computer, its home directory and Docker data. Enter the full device ID below to confirm.',
+   'devices.rc.failed': 'Operation incomplete. Refresh device status and try again.',
+-  'devices.rc.storageHint': 'Storage shown is for the home directory. Docker has a separate {{docker}} GiB volume.',
+-  'devices.rc.idle': 'Suspending stops processes on this computer and keeps its disks. Save your work first.',
++  'devices.rc.storageHint':
++    'Storage shown is for the home directory. Docker has a separate {{docker}} GiB volume.',
++  'devices.rc.idle':
++    'Suspending stops processes on this computer and keeps its disks. Save your work first.',
+   'devices.rc.loading': 'Checking device activity…',
+-  'devices.rc.hostedHint': 'This instance provides these computers through RC. Your administrator sets the profiles and limits.',
++  'devices.rc.hostedHint':
++    'This instance provides these computers through RC. Your administrator sets the profiles and limits.',
+   'devices.rc.hosted': 'Self-hosted cloud machine',
+-  'devices.rc.localLimit': 'You have reached the computer limit set by your administrator. Release a computer or contact your administrator.',
++  'devices.rc.localLimit':
++    'You have reached the computer limit set by your administrator. Release a computer or contact your administrator.',
+   'devices.rc.manage': 'Manage computer',
+diff --git a/packages/types/src/deviceMetric.ts b/packages/types/src/deviceMetric.ts
+index 973aacc525..1c5b66f9da 100644
+--- a/packages/types/src/deviceMetric.ts
++++ b/packages/types/src/deviceMetric.ts
+@@ -77,2 +77,4 @@ export interface DeviceMetricSeries {
+   diskTotalBytes: number | null;
++  /** RC reports the requested home allocation, not measured filesystem capacity. */
++  diskCapacityKind?: 'requested-home';
+   from: number;
+diff --git a/src/business/client/features/ManagedDeviceConnectTab.test.tsx b/src/business/client/features/ManagedDeviceConnectTab.test.tsx
+new file mode 100644
+index 0000000000..ff404ede57
+--- /dev/null
++++ b/src/business/client/features/ManagedDeviceConnectTab.test.tsx
+@@ -0,0 +1,101 @@
++import type { DeviceListItem } from '@lobechat/types';
++import { fireEvent, render, renderHook, screen } from '@testing-library/react';
++import { beforeEach, describe, expect, it, vi } from 'vitest';
++
++import ManagedDeviceConnectTab, { useHasManagedDeviceConnectTab } from './ManagedDeviceConnectTab';
++
++const id = 'rc-' + 'a'.repeat(32);
++const fixture = vi.hoisted(() => ({
++  registrations: [] as string[],
++  connection: {
++    data: { protocols: { ssh: 'disabled', e2b: 'pending', opensandbox: 'configured-unverified' } },
++    error: undefined as unknown,
++  },
++  mutate: vi.fn(),
++}));
++vi.mock('./RcComputer', () => ({
++  useRcConnectionInfo: () => ({ ...fixture.connection, mutate: fixture.mutate }),
++  useRcProfiles: (enabled: boolean) =>
++    enabled ? { registrations: fixture.registrations } : undefined,
++}));
++vi.mock('react-i18next', () => ({
++  useTranslation: () => ({ t: (key: string) => key }),
++}));
++
++const device = (overrides: Partial<DeviceListItem> = {}): DeviceListItem => ({
++  channels: [],
++  defaultCwd: null,
++  deviceId: id,
++  enroller: null,
++  friendlyName: 'Test computer',
++  hostname: null,
++  identitySource: 'managed-cloud-device',
++  lastSeen: '2026-01-01T00:00:00.000Z',
++  managedPhase: 'suspended',
++  online: false,
++  platform: 'linux',
++  registered: true,
++  scope: 'personal',
++  visibility: null,
++  workingDirs: [],
++  ...overrides,
++});
++
++beforeEach(() => {
++  fixture.registrations = [id];
++  fixture.connection.error = undefined;
++  fixture.mutate.mockReset();
++});
++
++describe('RC connection tab', () => {
++  it('only offers the existing terminal path for a confirmed owned registration', () => {
++    expect(renderHook(() => useHasManagedDeviceConnectTab(device(), true)).result.current).toBe(
++      true,
++    );
++    expect(renderHook(() => useHasManagedDeviceConnectTab(device(), false)).result.current).toBe(
++      false,
++    );
++    expect(
++      renderHook(() => useHasManagedDeviceConnectTab(device({ scope: 'workspace' }), true)).result
++        .current,
++    ).toBe(false);
++    fixture.registrations = [];
++    expect(renderHook(() => useHasManagedDeviceConnectTab(device(), true)).result.current).toBe(
++      false,
++    );
++  });
++
++  it('uses the existing terminal action and explicitly explains the unavailable cloud data plane', () => {
++    const open = vi.fn();
++    render(<ManagedDeviceConnectTab device={device()} onOpenTerminal={open} />);
++    expect(screen.getByText('devices.rc.connectNoDataPlane')).toBeInTheDocument();
++    for (const label of ['SSH', 'E2B', 'OpenSandbox'])
++      expect(screen.getByText(label)).toBeInTheDocument();
++    expect(screen.getByText('devices.rc.protocolDisabled')).toBeInTheDocument();
++    expect(screen.getByText('devices.rc.protocolPending')).toBeInTheDocument();
++    expect(screen.getByText('devices.rc.protocolConfigured')).toBeInTheDocument();
++    fireEvent.click(screen.getByRole('button', { name: 'devices.detail.tabs.terminal' }));
++    expect(open).toHaveBeenCalledOnce();
++  });
++
++  it('hides cached protocol metadata when verification fails and offers a retry', () => {
++    fixture.connection.error = new Error('unavailable');
++    render(<ManagedDeviceConnectTab device={device()} onOpenTerminal={vi.fn()} />);
++    expect(screen.queryByText('devices.rc.protocolConfigured')).not.toBeInTheDocument();
++    expect(screen.getByText('devices.rc.protocolUnavailable')).toBeInTheDocument();
++    fireEvent.click(screen.getByRole('button', { name: 'devices.rc.retry' }));
++    expect(fixture.mutate).toHaveBeenCalledOnce();
++  });
++
++  it('does not open a terminal on a device being deleted', () => {
++    const open = vi.fn();
++    render(
++      <ManagedDeviceConnectTab
++        device={device({ managedPhase: 'deleting' })}
++        onOpenTerminal={open}
++      />,
++    );
++    expect(screen.getByRole('button', { name: 'devices.detail.tabs.terminal' })).toBeDisabled();
++    expect(open).not.toHaveBeenCalled();
++  });
++});
+diff --git a/src/business/client/features/ManagedDeviceConnectTab.tsx b/src/business/client/features/ManagedDeviceConnectTab.tsx
+index 03efb0deea..ee506cc896 100644
+--- a/src/business/client/features/ManagedDeviceConnectTab.tsx
++++ b/src/business/client/features/ManagedDeviceConnectTab.tsx
+@@ -3,25 +3,104 @@
+ import type { DeviceListItem } from '@lobechat/types';
++import { Button, Flexbox, Text } from '@lobehub/ui';
+ import { memo } from 'react';
++import { useTranslation } from 'react-i18next';
++
++import {
++  getManagedDeviceStatus,
++  managedStatusLabelKey,
++} from '@/features/DeviceManager/managedDeviceStatus';
++
++import { useRcConnectionInfo, useRcProfiles } from './RcComputer';
+ 
+ export interface ManagedDeviceConnectTabProps {
+-  /** The managed cloud device opened in the detail page. */
+   device: DeviceListItem;
++  onOpenTerminal: () => void;
+ }
+ 
+-/**
+- * Whether this build provides a Connect tab on managed cloud device detail
+- * pages. Downstream builds override this module through `@/business/...` and
+- * set this to `true`.
+- */
+-export const hasManagedDeviceConnectTab = false;
++/** A registration, not an RC-looking device ID, enables this path. */
++export const useHasManagedDeviceConnectTab = (device: DeviceListItem, canOperate: boolean) => {
++  const profiles = useRcProfiles(
++    canOperate && device.scope === 'personal' && device.identitySource === 'managed-cloud-device',
++  );
++  return (
++    canOperate &&
++    device.scope === 'personal' &&
++    device.identitySource === 'managed-cloud-device' &&
++    /^rc-[a-f0-9]{32}$/.test(device.deviceId) &&
++    !!profiles?.registrations.includes(device.deviceId)
++  );
++};
+ 
+ /**
+- * Connection panel rendered inside the managed device detail page's Connect tab.
+- *
+- * Nothing in the open-source build: it has no managed device provider.
++ * RC uses the existing device Gateway. This tab never asks for Cloud Data
++ * Plane credentials, nor claims that a managed guest is a remote desktop.
++ * Opening the existing Terminal tab preserves its wake/presence/authorization gate.
+  */
+-const ManagedDeviceConnectTab = memo<ManagedDeviceConnectTabProps>(() => null);
++const ManagedDeviceConnectTab = memo<ManagedDeviceConnectTabProps>(({ device, onOpenTerminal }) => {
++  const { t } = useTranslation('setting');
++  const status = getManagedDeviceStatus(device);
++  const connection = useRcConnectionInfo(device.deviceId);
++  const protocols = connection.error ? undefined : connection.data?.protocols;
++  const protocolLabels = {
++    'configured-unverified': 'devices.rc.protocolConfigured',
++    'disabled': 'devices.rc.protocolDisabled',
++    'missing-ssh-key': 'devices.rc.protocolMissingKey',
++    'pending': 'devices.rc.protocolPending',
++  } as const;
++  const available = status !== 'deleting' && status !== 'failed';
++  return (
++    <Flexbox gap={12}>
++      <Text weight={500}>{t('devices.rc.connectTitle')}</Text>
++      <Text type={'secondary'}>{t('devices.rc.connectHint')}</Text>
++      <Text>
++        {status
++          ? t(managedStatusLabelKey[status])
++          : device.onlineUnknown
++            ? t('devices.status.checking')
++            : device.online
++              ? t('devices.status.online')
++              : t('devices.status.offline')}
++      </Text>
++      <Button disabled={!available} onClick={onOpenTerminal}>
++        {t('devices.detail.tabs.terminal')}
++      </Button>
++      <Flexbox gap={8}>
++        <Text weight={500}>{t('devices.rc.protocolTitle')}</Text>
++        {connection.error ? (
++          <Flexbox horizontal gap={8} align={'center'} role="alert">
++            <Text type={'secondary'}>{t('devices.rc.protocolUnavailable')}</Text>
++            <Button size={'small'} onClick={() => void connection.mutate()}>
++              {t('devices.rc.retry')}
++            </Button>
++          </Flexbox>
++        ) : !protocols ? (
++          <Text type={'secondary'} role="status">
++            {t('devices.rc.protocolLoading')}
++          </Text>
++        ) : (
++          (
++            [
++              ['SSH', protocols.ssh],
++              ['E2B', protocols.e2b],
++              ['OpenSandbox', protocols.opensandbox],
++            ] as const
++          ).map(([label, state]) => (
++            <Flexbox key={label} horizontal justify={'space-between'} gap={12}>
++              <Text>{label}</Text>
++              <Text type={'secondary'}>{t(protocolLabels[state])}</Text>
++            </Flexbox>
++          ))
++        )}
++        <Text fontSize={12} type={'secondary'}>
++          {t('devices.rc.protocolHint')}
++        </Text>
++        <Text fontSize={12} type={'secondary'}>
++          {t('devices.rc.connectNoDataPlane')}
++        </Text>
++      </Flexbox>
++    </Flexbox>
++  );
++});
+ 
+ ManagedDeviceConnectTab.displayName = 'ManagedDeviceConnectTab';
+-
+ export default ManagedDeviceConnectTab;
+diff --git a/src/business/client/features/RcComputer.tsx b/src/business/client/features/RcComputer.tsx
+index d59e056614..e37d2e0d67 100644
+--- a/src/business/client/features/RcComputer.tsx
++++ b/src/business/client/features/RcComputer.tsx
+@@ -32,2 +32,11 @@ export const useRcProfiles = (personal: boolean) => {
+ 
++export const useRcConnectionInfo = (deviceId: string) => {
++  const userId = useUserStore(userProfileSelectors.userId);
++  return useSWR(
++    userId && deviceId ? ['rc/connection-info', userId, deviceId] : null,
++    () => client().rcConnectionInfo.query({ deviceId }),
++    { refreshInterval: 5000, revalidateOnMount: true },
++  );
++};
++
+ const ComputerForm = ({
+@@ -50,2 +59,7 @@ const ComputerForm = ({
+   );
++  const resize = useSWR(
++    device && userId ? ['rc/resize-options', userId, device.deviceId] : null,
++    () => client().rcResizeOptions.query({ deviceId: device!.deviceId }),
++    { refreshInterval: 5000, revalidateOnMount: true },
++  );
+   const active = Boolean(activity.data?.runningTopics.length);
+@@ -62,5 +76,4 @@ const ComputerForm = ({
+   const [confirmDelete, setConfirmDelete] = useState(false);
+-  const choices = Object.entries(options.profiles)
+-    .filter(([, spec]) => !device || spec.storageGiB === device.managedSpec?.storageGiB)
+-    .map(([value, spec]) => ({
++  const choices = Object.entries(device ? (resize.data?.profiles ?? {}) : options.profiles).map(
++    ([value, spec]) => ({
+       label: (
+@@ -77,3 +90,4 @@ const ComputerForm = ({
+       value,
+-    }));
++    }),
++  );
+ 
+@@ -104,2 +118,3 @@ const ComputerForm = ({
+       void mutate(['rc/profiles', userId]).catch(() => undefined);
++      void resize.mutate().catch(() => undefined);
+       void activity.mutate().catch(() => undefined);
+@@ -183,3 +198,10 @@ const ComputerForm = ({
+     );
+-  const suspended = device?.managedPhase === 'suspended';
++  const phase = resize.data?.phase ?? device?.managedPhase;
++  const suspended = phase === 'suspended';
++  const canResize =
++    suspended &&
++    !!resize.data &&
++    !resize.error &&
++    !resize.isValidating &&
++    choices.some((choice) => choice.value === profile);
+   return (
+@@ -237,3 +259,38 @@ const ComputerForm = ({
+       )}
+-      {(!device || suspended) && (
++      {device && (
++        <Flexbox gap={4}>
++          <strong>{t('devices.rc.resizeOptions')}</strong>
++          {resize.error ? (
++            <div role="alert">
++              {t('devices.rc.resizeLoadFailed')}
++              <Button onClick={() => void resize.mutate()}>{t('devices.rc.retry')}</Button>
++            </div>
++          ) : !resize.data ? (
++            <div role="status">{t('devices.rc.resizeLoading')}</div>
++          ) : (
++            <>
++              <div>
++                {t('devices.rc.currentSpec', {
++                  spec: formatManagedDeviceSpec(
++                    {
++                      ...resize.data.current,
++                      storageGiB: resize.data.current.storageGiB ?? undefined,
++                    },
++                    {
++                      formatCores: (count) => t('devices.spec.cores', { count }),
++                      formatGiB: (count) => t('devices.spec.gib', { count }),
++                    },
++                  ),
++                })}
++              </div>
++              {!suspended && <small>{t('devices.rc.resizeSuspendFirst')}</small>}
++              {!choices.length && <small>{t('devices.rc.resizeNone')}</small>}
++              {resize.data.dockerGiB !== null && (
++                <small>{t('devices.rc.storageHint', { docker: resize.data.dockerGiB })}</small>
++              )}
++            </>
++          )}
++        </Flexbox>
++      )}
++      {(!device || (resize.data && !resize.error && choices.length > 0)) && (
+         <Flexbox gap={4}>
+@@ -241,2 +298,3 @@ const ComputerForm = ({
+             aria-label={t('devices.rc.resources')}
++            disabled={!!device && (!suspended || resize.isValidating)}
+             options={choices}
+@@ -247,3 +305,3 @@ const ComputerForm = ({
+           />
+-          <small>{t('devices.rc.storageHint', { docker: options.dockerGiB })}</small>
++          {!device && <small>{t('devices.rc.storageHint', { docker: options.dockerGiB })}</small>}
+         </Flexbox>
+@@ -277,3 +335,3 @@ const ComputerForm = ({
+             <Button
+-              disabled={busy || blocked || !profile}
++              disabled={busy || blocked || !canResize}
+               onClick={() =>
+@@ -291,3 +349,3 @@ const ComputerForm = ({
+           )}
+-          {suspended || device.managedPhase === 'failed' ? (
++          {suspended || phase === 'failed' ? (
+             <Button
+diff --git a/src/features/DeviceManager/DeviceDetail.tsx b/src/features/DeviceManager/DeviceDetail.tsx
+index 2db6b98c79..61a5691150 100644
+--- a/src/features/DeviceManager/DeviceDetail.tsx
++++ b/src/features/DeviceManager/DeviceDetail.tsx
+@@ -18,3 +18,3 @@ import { useSearchParams } from 'react-router';
+ import ManagedDeviceConnectTab, {
+-  hasManagedDeviceConnectTab,
++  useHasManagedDeviceConnectTab,
+ } from '@/business/client/features/ManagedDeviceConnectTab';
+@@ -57,3 +57,3 @@ const DeviceDetail = memo<DeviceDetailProps>(({ device, isConfirmed, isCurrent,
+   // reached with Back; other params are kept.
+-  const showConnectTab = hasManagedDeviceConnectTab;
++  const showConnectTab = useHasManagedDeviceConnectTab(device, canOperate);
+   const [searchParams, setSearchParams] = useSearchParams();
+@@ -156,3 +156,5 @@ const DeviceDetail = memo<DeviceDetailProps>(({ device, isConfirmed, isCurrent,
+ 
+-        {tab === 'connect' && showConnectTab && <ManagedDeviceConnectTab device={device} />}
++        {tab === 'connect' && showConnectTab && (
++          <ManagedDeviceConnectTab device={device} onOpenTerminal={() => setTab('terminal')} />
++        )}
+ 
+diff --git a/src/features/DeviceManager/DeviceHealth/viewState.test.ts b/src/features/DeviceManager/DeviceHealth/viewState.test.ts
+index 4c0765cbb4..245f40be73 100644
+--- a/src/features/DeviceManager/DeviceHealth/viewState.test.ts
++++ b/src/features/DeviceManager/DeviceHealth/viewState.test.ts
+@@ -77,2 +77,7 @@ describe('latestUsageView', () => {
+ 
++  it('does not treat a requested RC home allocation as a measured disk utilization series', () => {
++    const view = latestUsageView({ data: { ...reported, diskCapacityKind: 'requested-home' } });
++    expect(view).toMatchObject({ latest: { diskPercent: null }, reportsDisk: false });
++  });
++
+   // An lh / desktop version that predates disk reporting would otherwise show a permanent em dash.
+diff --git a/src/features/DeviceManager/DeviceHealth/viewState.ts b/src/features/DeviceManager/DeviceHealth/viewState.ts
+index 38751de346..9b387209e4 100644
+--- a/src/features/DeviceManager/DeviceHealth/viewState.ts
++++ b/src/features/DeviceManager/DeviceHealth/viewState.ts
+@@ -58,7 +58,9 @@ export const latestUsageView = (state: {
+   const { data } = state;
++  const latest = data && data.points.length > 0 ? buildHealthTimeline(data).latest : null;
++  const requestedHome = data?.diskCapacityKind === 'requested-home';
+   return {
+-    latest: data && data.points.length > 0 ? buildHealthTimeline(data).latest : null,
++    latest: latest && requestedHome ? { ...latest, diskPercent: null } : latest,
+     loading: false,
+     // A series cached before devices reported the disk has no such field.
+-    reportsDisk: !!data?.diskTotalBytes,
++    reportsDisk: !requestedHome && !!data?.diskTotalBytes,
+     // Load reads as a share of the cores, so it needs the core count too.
+diff --git a/src/features/DeviceManager/DeviceHoverPanel.tsx b/src/features/DeviceManager/DeviceHoverPanel.tsx
+index d8527bf0ab..d017a87555 100644
+--- a/src/features/DeviceManager/DeviceHoverPanel.tsx
++++ b/src/features/DeviceManager/DeviceHoverPanel.tsx
+@@ -25,2 +25,3 @@ import { useTranslation } from 'react-i18next';
+ 
++import { useRcProfiles } from '@/business/client/features/RcComputer';
+ import { formatSize } from '@/utils/format';
+@@ -128,2 +129,12 @@ const DeviceHoverPanel = ({ device }: DeviceHoverPanelProps) => {
+   const usage = latestUsageView({ data, error });
++  const rcProfiles = useRcProfiles(
++    device.scope === 'personal' && device.identitySource === 'managed-cloud-device',
++  );
++  const isRc =
++    data?.diskCapacityKind === 'requested-home' ||
++    !!rcProfiles?.registrations.includes(device.deviceId);
++  const rcStorage =
++    data?.diskCapacityKind === 'requested-home' && data.diskTotalBytes
++      ? data.diskTotalBytes / 1024 ** 3
++      : undefined;
+   const summary = buildDeviceHoverSummary(device, data);
+@@ -193,3 +204,3 @@ const DeviceHoverPanel = ({ device }: DeviceHoverPanelProps) => {
+                 )}
+-                {usage.reportsDisk && (
++                {!isRc && usage.reportsDisk && (
+                   <UsageMeter
+@@ -225,3 +236,8 @@ const DeviceHoverPanel = ({ device }: DeviceHoverPanelProps) => {
+       </InfoRow>
+-      {summary.diskTotalBytes && (
++      {isRc && rcStorage && (
++        <InfoRow icon={HardDriveIcon} label={t('devices.detail.disk')}>
++          {t('devices.rc.homeAllocation', { size: rcStorage })}
++        </InfoRow>
++      )}
++      {!isRc && summary.diskTotalBytes && (
+         <InfoRow icon={HardDriveIcon} label={t('devices.detail.disk')}>
+diff --git a/src/features/DeviceManager/DeviceMonitoring.tsx b/src/features/DeviceManager/DeviceMonitoring.tsx
+index 41c4b61239..27f5bce90e 100644
+--- a/src/features/DeviceManager/DeviceMonitoring.tsx
++++ b/src/features/DeviceManager/DeviceMonitoring.tsx
+@@ -20,2 +20,3 @@ import { useTranslation } from 'react-i18next';
+ 
++import { useRcProfiles } from '@/business/client/features/RcComputer';
+ import { formatSize } from '@/utils/format';
+@@ -36,2 +37,12 @@ const DeviceMonitoring = ({ device }: { device: DeviceListItem }) => {
+   const { data, error } = useDeviceMetricSeries(device.deviceId, device.scope);
++  const rcProfiles = useRcProfiles(
++    device.scope === 'personal' && device.identitySource === 'managed-cloud-device',
++  );
++  const isRc =
++    data?.diskCapacityKind === 'requested-home' ||
++    !!rcProfiles?.registrations.includes(device.deviceId);
++  const rcStorage =
++    data?.diskCapacityKind === 'requested-home' && data.diskTotalBytes
++      ? data.diskTotalBytes / 1024 ** 3
++      : undefined;
+   const usage = latestUsageView({ data, error });
+@@ -80,3 +91,8 @@ const DeviceMonitoring = ({ device }: { device: DeviceListItem }) => {
+         />
+-        {!usage.loading && usage.reportsDisk && (
++        {isRc && rcStorage && (
++          <DetailCard icon={HardDriveIcon} title={t('devices.detail.disk')}>
++            <Text>{t('devices.rc.homeAllocation', { size: rcStorage })}</Text>
++          </DetailCard>
++        )}
++        {!isRc && !usage.loading && usage.reportsDisk && (
+           <StatCard
+diff --git a/src/features/DeviceManager/DeviceOverview.tsx b/src/features/DeviceManager/DeviceOverview.tsx
+index 32da5e48f7..bdc68cf2dc 100644
+--- a/src/features/DeviceManager/DeviceOverview.tsx
++++ b/src/features/DeviceManager/DeviceOverview.tsx
+@@ -2,2 +2,3 @@
+ 
++import { useRcProfiles } from '@/business/client/features/RcComputer';
+ import { isDesktop } from '@lobechat/const';
+@@ -117,2 +118,12 @@ const DeviceOverview = ({
+ 
++  const rcProfiles = useRcProfiles(
++    device.scope === 'personal' && device.identitySource === 'managed-cloud-device',
++  );
++  const isRc =
++    data?.diskCapacityKind === 'requested-home' ||
++    !!rcProfiles?.registrations.includes(device.deviceId);
++  const rcStorage =
++    data?.diskCapacityKind === 'requested-home' && data.diskTotalBytes
++      ? data.diskTotalBytes / 1024 ** 3
++      : undefined;
+   const hardware = [
+@@ -122,5 +133,9 @@ const DeviceOverview = ({
+       : null,
+-    data?.diskTotalBytes
+-      ? t('devices.detail.hardwareDisk', { size: formatSize(data.diskTotalBytes) })
+-      : null,
++    isRc
++      ? rcStorage
++        ? t('devices.rc.homeAllocation', { size: rcStorage })
++        : null
++      : data?.diskTotalBytes
++        ? t('devices.detail.hardwareDisk', { size: formatSize(data.diskTotalBytes) })
++        : null,
+   ].filter(Boolean);
+diff --git a/src/features/DeviceManager/DeviceRow.tsx b/src/features/DeviceManager/DeviceRow.tsx
+index ff8d7ae9de..429c3f98da 100644
+--- a/src/features/DeviceManager/DeviceRow.tsx
++++ b/src/features/DeviceManager/DeviceRow.tsx
+@@ -13,2 +13,3 @@ import { useTranslation } from 'react-i18next';
+ 
++import { useRcProfiles } from '@/business/client/features/RcComputer';
+ import type { WorkspaceAdminCloudDeviceGovernance } from '@/business/client/hooks/useWorkspaceAdminCloudDevices';
+@@ -97,3 +98,9 @@ const DeviceRow = memo<DeviceRowProps>(
+     const freshUsage = online && !managedStatus ? currentUsage(data) : null;
+-    const freshDiskPercent = freshUsage ? (data?.points.at(-1)?.diskPercent ?? null) : null;
++    // A saved pre-upgrade RC series may still contain host disk usage.
++    const rcProfiles = useRcProfiles(device.scope === 'personal' && isManaged);
++    const isRc =
++      data?.diskCapacityKind === 'requested-home' ||
++      !!rcProfiles?.registrations.includes(device.deviceId);
++    const freshDiskPercent =
++      freshUsage && !isRc ? (data?.points.at(-1)?.diskPercent ?? null) : null;
+ 

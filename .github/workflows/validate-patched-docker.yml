@@ -107,7 +107,9 @@ jobs:
 
       - name: Test RC managed computers with a fake control plane
         working-directory: source
-        run: pnpm exec vitest run --project server apps/server/src/services/rc/
+        run: |
+          pnpm exec vitest run --project server apps/server/src/services/rc/ apps/server/src/routers/lambda/device/index.procedures.test.ts
+          pnpm exec vitest run --project app src/business/client/features/ManagedDeviceConnectTab.test.tsx src/features/DeviceManager/detailTabs.test.ts src/features/DeviceManager/deviceHoverSummary.test.ts src/features/DeviceManager/DeviceHealth/viewState.test.ts
 
       - name: Test native approval DB and runtime dispatch
         working-directory: source
