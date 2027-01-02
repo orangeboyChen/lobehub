@@ -1727,7 +1727,7 @@ index 15c2b32198..4c69471165 100644
 
    await notifyRename(ctx.db, agentId, written.previous, updateData);
 diff --git a/packages/locales/src/default/setting.ts b/packages/locales/src/default/setting.ts
-index 2ccbd6e837..c993f6ee92 100644
+index f668e16dd2..99965909f9 100644
 --- a/packages/locales/src/default/setting.ts
 +++ b/packages/locales/src/default/setting.ts
 @@ -20,6 +20,41 @@ export default {
@@ -1769,9 +1769,9 @@ index 2ccbd6e837..c993f6ee92 100644
 +  'devices.rc.suspend': 'Suspend and keep disks',
 +  'devices.rc.unbind': 'Unbind',
 +  'devices.rc.wake': 'Wake',
-   'devices.addDevice.button': 'Add device',
-   'devices.addDevice.cli.desc': 'For servers and machines without a screen',
-   'devices.addDevice.cli.title': 'Command line',
+   'deviceSecurity.account.action': 'Register',
+   'deviceSecurity.account.desc':
+     "Your account has this computer's public key, name and security level.",
 diff --git a/src/business/client/features/ManagedDeviceCreateEntry.tsx b/src/business/client/features/ManagedDeviceCreateEntry.tsx
 index ac7f9c5a37..cc5aff85b7 100644
 --- a/src/business/client/features/ManagedDeviceCreateEntry.tsx
