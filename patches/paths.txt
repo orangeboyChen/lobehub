@@ -14,3 +14,4 @@ patches/feature/native-agent-approval/native-agent-approval-policy.patch
 patches/feature/native-agent-approval/native-agent-approval.patch
 patches/feature/bark-push-notification/bark-native-chat.patch
 patches/feature/rc-managed-computer.patch
+patches/feature/rc-device-management.patch

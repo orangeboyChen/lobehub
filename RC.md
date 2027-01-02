@@ -10,6 +10,25 @@ database transaction. The agent and chat pickers use the current agent; Devices 
 choose one. Creating another machine for an agent with an active device selection fails instead of
 replacing that selection. Each machine has its own Workspace, bootstrap Secret, home and Docker volume.
 
+## RC device details
+
+In the patched web interface, **Manage computer** loads resize profiles from the owned Workspace,
+not the cached device-list hardware. Suspend and wait for confirmed suspension first. Only profiles
+with the same requested home-volume size are offered; Docker storage is unchanged. If no matching
+profile exists, the administrator must add a compatible CPU/RAM profile before retrying.
+The original owner and active-work checks still run at mutation time.
+
+The RC **Connect** tab reports Gateway presence and opens the existing authorized Terminal tab
+(which requests wake if needed). The integration does not implement the proprietary Cloud Data
+Plane or desktop streaming API. An official packaged client that calls Cloud-only procedures
+must use the patched web interface or be adapted separately.
+
+Hardware and monitoring report the configured home-volume request in GiB, with Docker's
+separate request in the management dialog. A local-path provisioner may expose the host
+filesystem size to the guest and may not enforce this request as a quota; RC disk utilization
+is therefore not shown until a trustworthy volume-specific measurement is available. Ordinary
+device metrics are unchanged.
+
 ## Assignment and active work
 
 The personal target selector and agent model prevent a second active binding to an occupied RC
