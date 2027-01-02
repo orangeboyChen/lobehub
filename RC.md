@@ -1,12 +1,25 @@
 # RC managed computers (experimental, off by default)
 
 Use an isolated test installation first. Do not set `LOBE_RC_CONFIG` until the following prerequisites hold.
-The patch registers personal devices, not workspace-wide devices. Each creation gets a fresh Workspace,
-a device-specific Secret and separate home and Docker volumes. The environment and chat pickers pass the
-new device to LobeHub's existing target selector. For a computer made in Devices, use its Bind Agent
-action. The owner can explicitly reuse or reassign devices. Native bindings are routing preferences:
-there is no hard per-agent access boundary within one account. Use a separate computer per agent and
-separate accounts for mutually untrusted principals.
+Each new computer requires a personal agent. Creation registers and binds a fresh device in one
+database transaction. The agent and chat pickers use the current agent; Devices asks the owner to
+choose one. Creating another machine for an agent with an active device selection fails instead of
+replacing that selection. Each machine has its own Workspace, bootstrap Secret, home and Docker volume.
+
+## Assignment and active work
+
+The personal target selector and agent model prevent a second active binding to an occupied RC
+computer. Cloning a personal agent drops its RC target. Use **Manage computer → Unbind**, then
+the native **Bind Agent** picker to reuse the machine. Reassignment preserves files and guest login
+state. This routing safeguard does not isolate mutually untrusted agents under one account. Use
+separate accounts for separate principals. Workspace sharing is outside this provider.
+
+Suspension stops guest processes. Save work first. The dialog polls native Device Activity and the
+server rechecks running topics for the device under a registration lock before suspend, resize, unbind
+and destroy. It refuses an active run or a failed activity lookup. Finish or explicitly stop runs
+before retrying. There is no force bypass. The check is a snapshot: a new dispatch may start after
+the check, and independent guest processes are outside topic tracking. A later request can wake a
+suspended guest. Destruction also requires unbinding and typing the device ID.
 
 ## Server prerequisites
 
@@ -76,10 +89,13 @@ and failed registrations too.
 1. Check disabled and unauthorized accounts, and reject workspace or API-key management calls.
    With two allowed users, verify one cannot list, wake, resize, suspend, destroy or authenticate
    as the other's device. Keep cluster access out of the browser.
-2. Open the personal agent environment picker, choose a profile and confirm. Create another machine
+2. Open the personal agent environment picker, choose a profile and confirm creation and binding.
+   Attempt a second agent binding in two browser tabs. Verify the second write fails. Confirm a
+   duplicate agent has no RC target. Exercise explicit unbind and reassignment. Create another machine
    for another agent. Check the selected IDs and home directories differ, and that the Gateway,
    not just RC readiness, reports each device online. Write distinct markers and build Docker images.
-3. Pause when idle. Guest processes stop; subsequent dispatched work may wake the device.
+3. With a topic running, check the disabled controls and server refusals, including an already
+   open confirmation dialog. Finish the run, save work and explicitly confirm suspension. Guest processes stop; subsequent dispatched work may wake the device.
    Confirm the pod exits and both volumes survive. Wake through the picker and check the markers
    and caches. While suspended, try a same-disk CPU/RAM change. RC must accept the patch.
    Storage is fixed at creation. Node-local volumes require their original node; requested capacity

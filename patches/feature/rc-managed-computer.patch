@@ -1,15 +1,19 @@
 diff --git a/apps/server/src/routers/lambda/device/rc.ts b/apps/server/src/routers/lambda/device/rc.ts
 new file mode 100644
-index 0000000000..f949ae5fc5
+index 0000000000..36f4d7b0ee
 --- /dev/null
 +++ b/apps/server/src/routers/lambda/device/rc.ts
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,195 @@
++import { MANAGED_CLOUD_CLUSTER_PROVIDER_V1 } from '@lobechat/types';
++import { TopicModel } from '@/database/models/topic';
++import { checkOperation } from '@/server/services/rc/safety';
++import { loadDeviceBoundAgents } from '../deviceBoundAgents';
 +import { TRPCError } from '@trpc/server';
 +import { and, eq, isNull } from 'drizzle-orm';
 +import { z } from 'zod';
 +
 +import { DeviceDeletionRepository } from '@/database/repositories/deviceDeletion';
-+import { devices, environmentInstances, environments } from '@/database/schemas';
++import { agents, devices, environmentInstances, environments } from '@/database/schemas';
 +import { deviceGateway } from '@/server/services/deviceGateway';
 +import { createComputer, personalClient, requireDevice } from '@/server/services/rc';
 +import { idPattern } from '@/server/services/rc/workspace';
@@ -26,20 +30,48 @@ index 0000000000..f949ae5fc5
 +const profile = z.string().min(1).max(40);
 +
 +export const rcProcedures = {
-+  rcProfiles: deviceProcedure.query(({ ctx }) => {
++  rcProfiles: deviceProcedure.query(async ({ ctx }) => {
 +    if (
 +      !deviceGateway.isConfigured ||
 +      ctx.apiKeyScopes !== undefined ||
 +      ctx.oidcAuth?.purpose !== undefined
 +    )
 +      return null;
++    if (ctx.workspaceId) return null;
 +    const client = personalClient(ctx);
 +    if (!client) return null;
 +    const { profiles, dockerGiB } = client.config;
-+    return { profiles, dockerGiB };
++    const personalAgents = await ctx.serverDB
++      .select({ id: agents.id, name: agents.name, title: agents.title })
++      .from(agents)
++      .where(and(eq(agents.userId, ctx.userId), isNull(agents.workspaceId)));
++    const registered = await ctx.serverDB
++      .select({ id: devices.deviceId })
++      .from(devices)
++      .innerJoin(
++        environmentInstances,
++        eq(environmentInstances.providerResourceId, devices.deviceId),
++      )
++      .innerJoin(environments, eq(environmentInstances.environmentId, environments.id))
++      .where(
++        and(
++          eq(devices.userId, ctx.userId),
++          isNull(devices.workspaceId),
++          eq(devices.identitySource, 'managed-cloud-device'),
++          eq(environments.userId, ctx.userId),
++          isNull(environments.workspaceId),
++          eq(environmentInstances.providerScope, client.config.namespace),
++          eq(environmentInstances.provider, MANAGED_CLOUD_CLUSTER_PROVIDER_V1),
++        ),
++      );
++    return { profiles, dockerGiB, personalAgents, registrations: registered.map((d) => d.id) };
 +  }),
 +  rcCreate: session
-+    .input(z.object({ name: z.string().trim().min(1).max(80), profile }).strict())
++    .input(
++      z
++        .object({ agentId: z.string().min(1), name: z.string().trim().min(1).max(80), profile })
++        .strict(),
++    )
 +    .mutation(({ ctx, input }) => {
 +      if (!deviceGateway.isConfigured) throw new TRPCError({ code: 'PRECONDITION_FAILED' });
 +      return createComputer(ctx.serverDB, ctx, input);
@@ -48,7 +80,10 @@ index 0000000000..f949ae5fc5
 +    .input(
 +      z.discriminatedUnion('action', [
 +        z.object({ action: z.literal('destroy'), deviceId: id, confirmation: id }).strict(),
-+        z.object({ action: z.literal('suspend'), deviceId: id }).strict(),
++        z.object({ action: z.literal('suspend'), confirm: z.literal(true), deviceId: id }).strict(),
++        z
++          .object({ action: z.literal('unbind'), agentId: z.string().min(1), deviceId: id })
++          .strict(),
 +        z.object({ action: z.literal('resize'), deviceId: id, profile }).strict(),
 +      ]),
 +    )
@@ -69,6 +104,43 @@ index 0000000000..f949ae5fc5
 +          )
 +          .for('update');
 +        if (!registration) throw new TRPCError({ code: 'NOT_FOUND' });
++        // Use the same device-scoped activity query as the native activity tab.
++        // An unavailable activity source must fail closed, never imply zero runs.
++        const active = await new TopicModel(tx, userId).queryTopics({
++          deviceId,
++          statuses: ['running'],
++        });
++        const bindings = await loadDeviceBoundAgents({ db: tx, deviceId, userId });
++        checkOperation(input.action, active.length, bindings.length);
++        if (input.action === 'unbind') {
++          if (!bindings.some((agent) => agent.id === input.agentId))
++            throw new TRPCError({ code: 'NOT_FOUND' });
++          const [agent] = await tx
++            .select({ config: agents.agencyConfig })
++            .from(agents)
++            .where(
++              and(
++                eq(agents.id, input.agentId),
++                eq(agents.userId, userId),
++                isNull(agents.workspaceId),
++              ),
++            )
++            .for('update');
++          if (!agent?.config || agent.config.boundDeviceId !== deviceId)
++            throw new TRPCError({ code: 'CONFLICT' });
++          const { boundDeviceId: _previous, ...config } = agent.config;
++          await tx
++            .update(agents)
++            .set({ agencyConfig: { ...config, executionTarget: 'none' } })
++            .where(
++              and(
++                eq(agents.id, input.agentId),
++                eq(agents.userId, userId),
++                isNull(agents.workspaceId),
++              ),
++            );
++          return { deleted: false };
++        }
 +        const row = await client.get(userId, deviceId);
 +        if (input.action !== 'destroy') {
 +          if (!row) throw new TRPCError({ code: 'NOT_FOUND' });
@@ -128,15 +200,18 @@ index 0000000000..f949ae5fc5
 +    }),
 +};
 diff --git a/apps/server/src/routers/lambda/device/registry.ts b/apps/server/src/routers/lambda/device/registry.ts
-index 6e5c73244a..bed24b7dd9 100644
+index 6e5c73244a..72de430671 100644
 --- a/apps/server/src/routers/lambda/device/registry.ts
 +++ b/apps/server/src/routers/lambda/device/registry.ts
-@@ -1,3 +1,4 @@
+@@ -1,3 +1,7 @@
++import { requireDevice } from '@/server/services/rc';
++import { isRcRegistration } from '@/server/services/rc/safety';
++import { idPattern } from '@/server/services/rc/workspace';
 +import { rcProcedures } from './rc';
  import type {
    DeviceChannel,
    DeviceEnroller,
-@@ -127,6 +128,7 @@ const resolveRunUserIds = async (
+@@ -127,6 +131,7 @@ const resolveRunUserIds = async (
  const RUNNING_SUMMARY_LIMIT = 500;
 
  export const registryRouter = router({
@@ -144,15 +219,21 @@ index 6e5c73244a..bed24b7dd9 100644
    /**
     * What the device is doing for the caller: topics running on it right now
     * and the agents routed to it. Both reads go through the regular content
-@@ -537,6 +539,12 @@ export const registryRouter = router({
+@@ -537,6 +542,18 @@ export const registryRouter = router({
    removeDevice: deviceProcedure
      .input(z.object({ deviceId: z.string() }))
      .mutation(async ({ ctx, input }) => {
-+      if (/^rc-[a-f0-9]{32}$/.test(input.deviceId)) {
-+        throw new TRPCError({
-+          code: 'FORBIDDEN',
-+          message: 'Destroy this computer from its RC controls.',
-+        });
++      if (process.env.LOBE_RC_CONFIG && idPattern.test(input.deviceId)) {
++        const personal = await ctx.deviceModel.findPersonalByDeviceId(input.deviceId);
++        if (isRcRegistration(personal)) {
++          // A managed device owned by another provider may use the same ID format.
++          const rc = await requireDevice(ctx.serverDB, { userId: ctx.userId }, input.deviceId)
++            .catch((error) => {
++              if (error instanceof TRPCError && error.code === 'NOT_FOUND') return;
++              throw error;
++            });
++          if (rc) throw new TRPCError({ code: 'FORBIDDEN', message: 'RC_CONFIRM_REQUIRED' });
++        }
 +      }
        const removed = await new DeviceDeletionRepository(
          ctx.serverDB,
@@ -215,12 +296,80 @@ index 0000000000..d7ba567558
 +  }
 +  expect(select).not.toHaveBeenCalled();
 +});
+diff --git a/apps/server/src/services/rc/binding.test.ts b/apps/server/src/services/rc/binding.test.ts
+new file mode 100644
+index 0000000000..0a2b981bbb
+--- /dev/null
++++ b/apps/server/src/services/rc/binding.test.ts
+@@ -0,0 +1,62 @@
++import { afterEach, expect, it, vi } from 'vitest';
++
++import { lockRcBinding, rcTarget } from '@/database/models/agent/rcBinding';
++
++const id = 'rc-' + '1'.repeat(32);
++const personal = { owner: 'alice', scope: null };
++afterEach(() => {
++  vi.unstubAllEnvs();
++});
++
++function fixture(rows: unknown[][]) {
++  const calls: string[] = [];
++  const tx = {
++    select: () => ({
++      from: () => ({
++        where: () => ({
++          for: async (mode: string) => {
++            calls.push(mode);
++            return rows.shift();
++          },
++          limit: async () => {
++            calls.push('check');
++            return rows.shift();
++          },
++        }),
++      }),
++    }),
++  };
++  return { calls, tx: tx as unknown as Parameters<typeof lockRcBinding>[0] };
++}
++
++it('only guards active routes, not dormant saved IDs or ordinary devices', () => {
++  vi.stubEnv('LOBE_RC_CONFIG', '');
++  expect(rcTarget({ executionTarget: 'device', boundDeviceId: id })).toBeUndefined();
++  vi.stubEnv('LOBE_RC_CONFIG', '{}');
++  expect(rcTarget({ executionTarget: 'device', boundDeviceId: id })).toBe(id);
++  expect(rcTarget({ executionTarget: 'local', boundDeviceId: id })).toBe(id);
++  expect(rcTarget({ executionTarget: 'none', boundDeviceId: id })).toBeUndefined();
++  expect(rcTarget({ executionTarget: 'device', boundDeviceId: 'rc-other' })).toBeUndefined();
++});
++
++it('locks before checking another agent and permits reassignment only after release', async () => {
++  const claimed = fixture([[personal], [personal], [{ id: 'first' }]]);
++  await expect(lockRcBinding(claimed.tx, 'alice', 'second', id)).rejects.toThrow('RC_DEVICE_BOUND');
++  expect(claimed.calls).toEqual(['update', 'update', 'check']);
++  const released = fixture([[personal], [personal], []]);
++  await expect(lockRcBinding(released.tx, 'alice', 'second', id)).resolves.toBeUndefined();
++});
++
++it('does not enroll another owner or workspace agent, even when the registration ID is known', async () => {
++  for (const agent of [
++    { ...personal, owner: 'other' },
++    { ...personal, scope: 'workspace' },
++  ]) {
++    const { tx } = fixture([[personal], [agent], []]);
++    await expect(lockRcBinding(tx, 'alice', 'other', id)).rejects.toMatchObject({
++      code: 'FORBIDDEN',
++    });
++  }
++  const { tx } = fixture([[]]);
++  await expect(lockRcBinding(tx, 'alice', 'other', id)).resolves.toBeUndefined();
++});
 diff --git a/apps/server/src/services/rc/index.ts b/apps/server/src/services/rc/index.ts
 new file mode 100644
-index 0000000000..d5b76ce977
+index 0000000000..02eb2d0749
 --- /dev/null
 +++ b/apps/server/src/services/rc/index.ts
-@@ -0,0 +1,208 @@
+@@ -0,0 +1,228 @@
 +import type { LobeChatDatabase } from '@lobechat/database';
 +import {
 +  MANAGED_CLOUD_CLUSTER_PROVIDER_V1,
@@ -238,7 +387,7 @@ index 0000000000..d5b76ce977
 +  ManagedDeviceTokenResult,
 +} from '@/business/server/managedDevice';
 +import { getServerDB } from '@/database/core/web-server';
-+import { devices, environmentInstances, environments, users } from '@/database/schemas';
++import { agents, devices, environmentInstances, environments, users } from '@/database/schemas';
 +import { signManagedDeviceToken } from '@/libs/trpc/utils/internalJwt';
 +
 +import { kubeRequest } from './kubernetes';
@@ -297,7 +446,7 @@ index 0000000000..d5b76ce977
 +export async function createComputer(
 +  db: LobeChatDatabase,
 +  scope: ManagedDeviceScope,
-+  input: { name: string; profile: string },
++  input: { agentId: string; name: string; profile: string },
 +) {
 +  const client = personalClient(scope);
 +  if (!client || !Object.hasOwn(client.config.profiles, input.profile))
@@ -308,6 +457,20 @@ index 0000000000..d5b76ce977
 +  // leave a visible, owner-removable handle, never a second untracked machine.
 +  await db.transaction(async (tx) => {
 +    await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for('update');
++    // Taking the personal agent lock before quota and insertion prevents a
++    // double click or second tab from silently replacing its active machine.
++    const [agent] = await tx
++      .select({ config: agents.agencyConfig, id: agents.id })
++      .from(agents)
++      .where(
++        and(eq(agents.id, input.agentId), eq(agents.userId, userId), isNull(agents.workspaceId)),
++      )
++      .for('update');
++    if (!agent) throw new TRPCError({ code: 'NOT_FOUND' });
++    const previous = agent.config?.boundDeviceId;
++    if (previous && ['device', 'local'].includes(agent.config?.executionTarget ?? '')) {
++      throw new TRPCError({ code: 'CONFLICT', message: 'RC_AGENT_BOUND' });
++    }
 +    const existing = await tx.select({ id: devices.id }).from(devices).where(owned(userId));
 +    if (existing.length >= client.config.maxDevices)
 +      throw new TRPCError({ code: 'CONFLICT', message: 'RC quota reached' });
@@ -339,6 +502,12 @@ index 0000000000..d5b76ce977
 +      platform: 'linux',
 +      userId,
 +    });
++    await tx
++      .update(agents)
++      .set({
++        agencyConfig: { ...agent.config, boundDeviceId: deviceId, executionTarget: 'device' },
++      })
++      .where(eq(agents.id, agent.id));
 +  });
 +  try {
 +    await db.transaction(async (tx) => {
@@ -492,6 +661,73 @@ index 0000000000..4066cfe716
 +    req.end(body && JSON.stringify(body));
 +  });
 +};
+diff --git a/apps/server/src/services/rc/safety.test.ts b/apps/server/src/services/rc/safety.test.ts
+new file mode 100644
+index 0000000000..b892cef18e
+--- /dev/null
++++ b/apps/server/src/services/rc/safety.test.ts
+@@ -0,0 +1,31 @@
++import { afterEach, expect, it, vi } from 'vitest';
++
++import { checkOperation, isRcRegistration } from './safety';
++
++const device = { deviceId: 'rc-' + 'c'.repeat(32), identitySource: 'managed-cloud-device' };
++afterEach(() => { vi.unstubAllEnvs(); });
++
++it('leaves ordinary removal alone for disabled, lookalike and non-managed devices', () => {
++  vi.stubEnv('LOBE_RC_CONFIG', '');
++  expect(isRcRegistration(device)).toBe(false);
++  vi.stubEnv('LOBE_RC_CONFIG', '{}');
++  expect(isRcRegistration(null)).toBe(false);
++  expect(isRcRegistration({ ...device, identitySource: 'machine-id' })).toBe(false);
++  expect(isRcRegistration({ ...device, deviceId: 'other' })).toBe(false);
++  expect(isRcRegistration(device)).toBe(true);
++});
++
++it('requires idle, and explicit release before destroying a bound computer', () => {
++  for (const action of ['resize', 'suspend', 'unbind', 'destroy'] as const)
++    expect(() => checkOperation(action, 1, 0)).toThrow('RC_RUNNING');
++  expect(() => checkOperation('destroy', 0, 1)).toThrow('RC_DEVICE_BOUND');
++  expect(() => checkOperation('suspend', 0, 1)).not.toThrow();
++  expect(() => checkOperation('unbind', 0, 1)).not.toThrow();
++  expect(() => checkOperation('destroy', 0, 0)).not.toThrow();
++});
++
++it('never silently interrupts running topics, even with the correct destroy confirmation', () => {
++  expect(() => checkOperation('destroy', 2, 1)).toThrow('RC_RUNNING');
++  expect(() => checkOperation('destroy', 0, 1)).toThrow('RC_DEVICE_BOUND');
++  expect(() => checkOperation('destroy', 0, 0)).not.toThrow();
++});
+diff --git a/apps/server/src/services/rc/safety.ts b/apps/server/src/services/rc/safety.ts
+new file mode 100644
+index 0000000000..80e7bc82ca
+--- /dev/null
++++ b/apps/server/src/services/rc/safety.ts
+@@ -0,0 +1,24 @@
++import { TRPCError } from '@trpc/server';
++
++import { idPattern } from './workspace';
++
++export function isRcRegistration(
++  device: { deviceId: string; identitySource?: string | null } | null | undefined,
++) {
++  return Boolean(
++    process.env.LOBE_RC_CONFIG &&
++    device &&
++    idPattern.test(device.deviceId) &&
++    device.identitySource === 'managed-cloud-device',
++  );
++}
++
++export function checkOperation(
++  action: 'suspend' | 'resize' | 'destroy' | 'unbind',
++  running: number,
++  bound: number,
++) {
++  if (running > 0) throw new TRPCError({ code: 'CONFLICT', message: 'RC_RUNNING' });
++  if (action === 'destroy' && bound > 0)
++    throw new TRPCError({ code: 'CONFLICT', message: 'RC_DEVICE_BOUND' });
++}
 diff --git a/apps/server/src/services/rc/workspace.test.ts b/apps/server/src/services/rc/workspace.test.ts
 new file mode 100644
 index 0000000000..8cea1ecc3d
@@ -899,6 +1135,90 @@ index 0000000000..f15f65bf7e
 +    timingSafeEqual(Buffer.from(digest(secret)), Buffer.from(hash))
 +  );
 +}
+diff --git a/locales/en-US/setting.json b/locales/en-US/setting.json
+index 285d1d02fe..85eaf3e1f0 100644
+--- a/locales/en-US/setting.json
++++ b/locales/en-US/setting.json
+@@ -674,6 +674,37 @@
+   "devices.activity.runningTopics.empty": "Nothing is running on this device right now",
+   "devices.activity.runningTopics.open": "Open topic",
+   "devices.activity.runningTopics.title": "Running topics",
++  "devices.rc.agent": "Select a personal agent",
++  "devices.rc.agentBusy": "This agent already has a device. Clear its current selection first.",
++  "devices.rc.blocked": "Could not check activity. Refresh and retry.",
++  "devices.rc.bound": "Unbind this computer from its current agent before reassigning or destroying it.",
++  "devices.rc.boundTo": "Bound to {{agent}}",
++  "devices.rc.busy": "A task is running. Wait for it to finish or stop it yourself, then retry.",
++  "devices.rc.check": "Check deletion",
++  "devices.rc.confirmPause": "Confirm suspension",
++  "devices.rc.create": "Create cloud computer",
++  "devices.rc.createBind": "Create and bind",
++  "devices.rc.createHelp": "Create a persistent computer and bind it to the selected personal agent.",
++  "devices.rc.deleting": "Deletion in progress. Check the status again shortly.",
++  "devices.rc.destroy": "Destroy permanently",
++  "devices.rc.destroyWarning": "Permanently delete this computer, its home directory and Docker data. Enter the full device ID below to confirm.",
++  "devices.rc.failed": "Operation incomplete. Refresh device status and try again.",
++  "devices.rc.hardware": "{{cpu}} cores / {{memory}} GiB RAM / {{disk}} GiB home / {{docker}} GiB Docker",
++  "devices.rc.idle": "Suspending stops processes on this computer and keeps its disks. Save your work first.",
++  "devices.rc.loading": "Checking device activity…",
++  "devices.rc.manage": "Manage computer",
++  "devices.rc.name": "Computer name",
++  "devices.rc.new": "Create a personal cloud computer",
++  "devices.rc.pending": "Waiting for RC to release resources. Check again shortly.",
++  "devices.rc.profile": "Choose CPU, memory and storage",
++  "devices.rc.refresh": "Refresh activity",
++  "devices.rc.release": "Unbinding lets you assign this computer to another agent. Files are kept.",
++  "devices.rc.remove": "Destroy…",
++  "devices.rc.resize": "Apply resources",
++  "devices.rc.resources": "Resources",
++  "devices.rc.suspend": "Suspend and keep disks",
++  "devices.rc.unbind": "Unbind",
++  "devices.rc.wake": "Wake",
+   "devices.addDevice.button": "Add device",
+   "devices.addDevice.cli.desc": "For servers and machines without a screen",
+   "devices.addDevice.cli.title": "Command line",
+diff --git a/locales/zh-CN/setting.json b/locales/zh-CN/setting.json
+index 3ea173535c..b42c2a8d3b 100644
+--- a/locales/zh-CN/setting.json
++++ b/locales/zh-CN/setting.json
+@@ -673,6 +673,37 @@
+   "devices.activity.runningTopics.empty": "这台设备上暂时没有正在运行的话题",
+   "devices.activity.runningTopics.open": "打开话题",
+   "devices.activity.runningTopics.title": "运行中的话题",
++  "devices.rc.agent": "选择个人 Agent",
++  "devices.rc.agentBusy": "此 Agent 已选择设备。请先取消原设备选择。",
++  "devices.rc.blocked": "检查设备活动失败，请刷新重试。",
++  "devices.rc.bound": "请先在原 Agent 上解除绑定，再分配或销毁这台云电脑。",
++  "devices.rc.boundTo": "已绑定至 {{agent}}",
++  "devices.rc.busy": "有任务正在运行。请等待任务结束或手动停止任务后重试。",
++  "devices.rc.check": "检查销毁状态",
++  "devices.rc.confirmPause": "确认暂停",
++  "devices.rc.create": "创建云电脑",
++  "devices.rc.createBind": "确认创建并绑定",
++  "devices.rc.createHelp": "创建一台持久云电脑并绑定至所选个人 Agent。",
++  "devices.rc.deleting": "正在销毁，请稍后检查状态",
++  "devices.rc.destroy": "永久销毁",
++  "devices.rc.destroyWarning": "永久删除云电脑及其主目录和 Docker 数据。输入下方完整设备 ID 确认。",
++  "devices.rc.failed": "操作未完成，请刷新设备状态后重试。",
++  "devices.rc.hardware": "{{cpu}} 核 / {{memory}} GiB 内存 / {{disk}} GiB 主目录 / {{docker}} GiB Docker",
++  "devices.rc.idle": "暂停会中断电脑上的进程，磁盘数据会保留。请先保存工作。",
++  "devices.rc.loading": "正在检查设备活动…",
++  "devices.rc.manage": "管理云电脑",
++  "devices.rc.name": "云电脑名称",
++  "devices.rc.new": "创建个人云电脑",
++  "devices.rc.pending": "等待 RC 释放资源，请稍后检查。",
++  "devices.rc.profile": "选择 CPU、内存和存储",
++  "devices.rc.refresh": "重新检查",
++  "devices.rc.release": "解除绑定后，其他 Agent 才能选择此设备。此操作不会删除文件。",
++  "devices.rc.remove": "销毁…",
++  "devices.rc.resize": "应用规格",
++  "devices.rc.resources": "资源规格",
++  "devices.rc.suspend": "暂停并保留磁盘",
++  "devices.rc.unbind": "解除绑定",
++  "devices.rc.wake": "唤醒",
+   "devices.addDevice.button": "添加设备",
+   "devices.addDevice.cli.desc": "适合服务器和没有屏幕的机器",
+   "devices.addDevice.cli.title": "命令行",
 diff --git a/packages/business-server/src/managedDevice.ts b/packages/business-server/src/managedDevice.ts
 index 685d6245d0..5af885fa96 100644
 --- a/packages/business-server/src/managedDevice.ts
@@ -944,12 +1264,236 @@ index 685d6245d0..5af885fa96 100644
 
  /**
   * A managed cloud device whose `devices` row was just deleted. `userId` is the
+diff --git a/packages/database/src/models/agent/context.ts b/packages/database/src/models/agent/context.ts
+index e3a8061ddc..09aa83d621 100644
+--- a/packages/database/src/models/agent/context.ts
++++ b/packages/database/src/models/agent/context.ts
+@@ -1,3 +1,4 @@
++import { rcTarget } from './rcBinding';
+ import type { LobeAgentAgencyConfig } from '@lobechat/types';
+ import { DEFAULT_WORKSPACE_AGENT_SELECTION_POLICIES } from '@lobechat/types';
+ import { TRPCError } from '@trpc/server';
+@@ -179,6 +180,14 @@ export const createAgentModelContext = ({
+       agencyConfig: PartialDeep<LobeAgentAgencyConfig> | null | undefined,
+       storedConfig?: LobeAgentAgencyConfig | null,
+     ): Promise<void> => {
++      // Import and bulk-create must not copy a live personal cloud binding.
++      if (!agentWorkspaceId && storedConfig === undefined && rcTarget(agencyConfig as LobeAgentAgencyConfig)) {
++        const [row] = await ctx.db.select({ id: devices.id }).from(devices).where(and(
++          eq(devices.deviceId, agencyConfig!.boundDeviceId!),
++          eq(devices.identitySource, 'managed-cloud-device'),
++        ));
++        if (row) throw new TRPCError({ code: 'CONFLICT', message: 'RC_DEVICE_BOUND' });
++      }
+       if (!agentWorkspaceId) return;
+       const existing = new Set(ctx.collectBoundDeviceIds(storedConfig));
+       const candidates = ctx.collectBoundDeviceIds(agencyConfig).filter((id) => !existing.has(id));
+diff --git a/packages/database/src/models/agent/create.ts b/packages/database/src/models/agent/create.ts
+index bd07af35c3..269b56fd05 100644
+--- a/packages/database/src/models/agent/create.ts
++++ b/packages/database/src/models/agent/create.ts
+@@ -1,3 +1,5 @@
++import { rcTarget } from './rcBinding';
++import { devices } from '../../schemas/device';
+ import { getAgentPersistConfig } from '@lobechat/builtin-agents';
+ import { INBOX_SESSION_ID } from '@lobechat/const';
+ import { isPlatformAgentSlug } from '@lobechat/types';
+@@ -160,7 +162,7 @@ export const duplicate = async (
+   // device. Sanitize exactly like `transferAgents` does when moving into a
+   // workspace. Personal-scope copies keep existing bindings (any device is
+   // reachable there).
+-  const agencyConfig = ctx.workspaceId
++  let agencyConfig = ctx.workspaceId
+     ? (
+         await ctx.sanitizeAgencyConfigForWorkspace(ctx.db, ctx.workspaceId, [
+           sourceAgent.agencyConfig,
+@@ -168,6 +170,15 @@ export const duplicate = async (
+       )[0]
+     : (sourceAgent.agencyConfig ?? null);
+
++  // A duplicate may retain its runtime settings but must choose a fresh computer.
++  if (!ctx.workspaceId && agencyConfig && rcTarget(agencyConfig)) {
++    const [managed] = await ctx.db.select({ id: devices.id }).from(devices)
++      .where(and(eq(devices.deviceId, agencyConfig.boundDeviceId!), eq(devices.identitySource, 'managed-cloud-device')));
++    if (managed) {
++      const { boundDeviceId: _id, executionTarget: _target, ...rest } = agencyConfig;
++      agencyConfig = rest;
++    }
++  }
+   // Create new agent with explicit include fields
+   const [newAgent] = await ctx.db
+     .insert(agents)
+diff --git a/packages/database/src/models/agent/rcBinding.ts b/packages/database/src/models/agent/rcBinding.ts
+new file mode 100644
+index 0000000000..096542d579
+--- /dev/null
++++ b/packages/database/src/models/agent/rcBinding.ts
+@@ -0,0 +1,53 @@
++import { MANAGED_CLOUD_DEVICE_IDENTITY_SOURCE } from '@lobechat/types';
++import { TRPCError } from '@trpc/server';
++import { and, eq, isNull, ne, sql } from 'drizzle-orm';
++
++import { agents, devices } from '../../schemas';
++import type { Transaction } from '../../type';
++
++type Target = { boundDeviceId?: string; executionTarget?: string } | undefined | null;
++export const rcCandidate = (id?: string): id is string =>
++  Boolean(process.env.LOBE_RC_CONFIG && id && /^rc-[a-f0-9]{32}$/.test(id));
++
++export const rcTarget = (config: Target) =>
++  (config?.executionTarget === 'device' || config?.executionTarget === 'local') &&
++  rcCandidate(config.boundDeviceId)
++    ? config.boundDeviceId
++    : undefined;
++
++// Serialize all personal picker writes for this computer. The following SELECT
++// runs after the lock is acquired, so READ COMMITTED sees a competing bind.
++export async function lockRcBinding(tx: Transaction, userId: string, agentId: string, id: string) {
++  const [device] = await tx
++    .select({ id: devices.id, owner: devices.userId, scope: devices.workspaceId })
++    .from(devices)
++    .where(
++      and(
++        eq(devices.deviceId, id),
++        eq(devices.identitySource, MANAGED_CLOUD_DEVICE_IDENTITY_SOURCE),
++      ),
++    )
++    .for('update');
++  if (!device) return;
++  const [agent] = await tx
++    .select({ owner: agents.userId, scope: agents.workspaceId })
++    .from(agents)
++    .where(eq(agents.id, agentId))
++    .for('update');
++  if (!agent || agent.scope || agent.owner !== userId || device.owner !== userId || device.scope)
++    throw new TRPCError({ code: 'FORBIDDEN' });
++  const [other] = await tx
++    .select({ id: agents.id })
++    .from(agents)
++    .where(
++      and(
++        eq(agents.userId, userId),
++        isNull(agents.workspaceId),
++        ne(agents.id, agentId),
++        sql`${agents.agencyConfig}->>'executionTarget' in ('device', 'local')`,
++        sql`${agents.agencyConfig}->>'boundDeviceId' = ${id}`,
++      ),
++    )
++    .limit(1);
++  if (other) throw new TRPCError({ code: 'CONFLICT', message: 'RC_DEVICE_BOUND' });
++}
+diff --git a/packages/database/src/models/agent/update.ts b/packages/database/src/models/agent/update.ts
+index 15c2b32198..4c69471165 100644
+--- a/packages/database/src/models/agent/update.ts
++++ b/packages/database/src/models/agent/update.ts
+@@ -1,3 +1,4 @@
++import { lockRcBinding, rcTarget } from './rcBinding';
+ import { BUILTIN_AGENT_SLUGS } from '@lobechat/builtin-agents';
+ import { INBOX_SESSION_ID, isHeterogeneousAgentModelId } from '@lobechat/const';
+ import {
+@@ -161,6 +162,7 @@ export const update = async (ctx: AgentModelContext, agentId: string, data: Part
+     ctx.db,
+     and(eq(agents.id, agentId), ctx.ownership()),
+     { ...sanitizedData, updatedAt: new Date() },
++    { agentId, userId: ctx.userId },
+   );
+   await notifyRename(ctx.db, agentId, previous, sanitizedData);
+   return result;
+@@ -187,7 +189,15 @@ const writeAgent = async (
+   db: LobeChatDatabase | Transaction,
+   where: SQL | undefined,
+   values: AgentWrite,
++  binding?: { agentId: string; userId: string },
+ ): Promise<{ previous?: AgentProfileFields; result: unknown }> => {
++  const target = rcTarget(values.agencyConfig as AgentItem['agencyConfig']);
++  if (binding && target) {
++    return db.transaction(async (tx) => {
++      await lockRcBinding(tx, binding.userId, binding.agentId, target);
++      return writeAgent(tx, where, values);
++    });
++  }
+   const data =
+     values.chatConfig === undefined
+       ? values
+@@ -410,7 +420,7 @@ export const updateConfig = async (
+
+   if (!agent) return;
+
+-  await ctx.assertWorkspaceDeviceBinding(agent.workspaceId, data.agencyConfig, agent.agencyConfig);
++  await ctx.assertWorkspaceDeviceBinding(agent.workspaceId, data.agencyConfig, agent.agencyConfig ?? null);
+
+   // First process the params field: undefined means delete, null means disable flag
+   const existingParams = agent.params ?? {};
+@@ -612,7 +622,7 @@ export const updateConfig = async (
+             updateData.plugins = plugins.filter(
+               (entry) => !moved.includes(parsePluginEntry(entry).identifier),
+             ) as typeof updateData.plugins;
+-          if (!pinPrivate) return writeAgent(tx, where, updateData);
++          if (!pinPrivate) return writeAgent(tx, where, updateData, { agentId, userId: ctx.userId });
+           const [locked] = await tx
+             .select({ visibility: agents.visibility })
+             .from(agents)
+@@ -620,9 +630,9 @@ export const updateConfig = async (
+             .for('update');
+           if (!locked) return;
+           if (locked.visibility !== 'private') throw agentPublishedConcurrentlyError();
+-          return writeAgent(tx, where, updateData);
++          return writeAgent(tx, where, updateData, { agentId, userId: ctx.userId });
+         })
+-      : await writeAgent(ctx.db, where, updateData);
++      : await writeAgent(ctx.db, where, updateData, { agentId, userId: ctx.userId });
+   if (!written) return;
+
+   await notifyRename(ctx.db, agentId, written.previous, updateData);
+diff --git a/packages/locales/src/default/setting.ts b/packages/locales/src/default/setting.ts
+index 2ccbd6e837..9f32b324f3 100644
+--- a/packages/locales/src/default/setting.ts
++++ b/packages/locales/src/default/setting.ts
+@@ -20,6 +20,37 @@ export default {
+   'connectorMarket.section.showAll': 'Show all',
+   'connectorMarket.section.showLess': 'Show less',
+   'connectorMarket.source': 'Source',
++  'devices.rc.agent': 'Select a personal agent',
++  'devices.rc.agentBusy': 'This agent already has a device. Clear its current selection first.',
++  'devices.rc.blocked': 'Could not check activity. Refresh and retry.',
++  'devices.rc.bound': 'Unbind this computer from its current agent before reassigning or destroying it.',
++  'devices.rc.boundTo': 'Bound to {{agent}}',
++  'devices.rc.busy': 'A task is running. Wait for it to finish or stop it yourself, then retry.',
++  'devices.rc.check': 'Check deletion',
++  'devices.rc.confirmPause': 'Confirm suspension',
++  'devices.rc.create': 'Create cloud computer',
++  'devices.rc.createBind': 'Create and bind',
++  'devices.rc.createHelp': 'Create a persistent computer and bind it to the selected personal agent.',
++  'devices.rc.deleting': 'Deletion in progress. Check the status again shortly.',
++  'devices.rc.destroy': 'Destroy permanently',
++  'devices.rc.destroyWarning': 'Permanently delete this computer, its home directory and Docker data. Enter the full device ID below to confirm.',
++  'devices.rc.failed': 'Operation incomplete. Refresh device status and try again.',
++  'devices.rc.hardware': '{{cpu}} cores / {{memory}} GiB RAM / {{disk}} GiB home / {{docker}} GiB Docker',
++  'devices.rc.idle': 'Suspending stops processes on this computer and keeps its disks. Save your work first.',
++  'devices.rc.loading': 'Checking device activity…',
++  'devices.rc.manage': 'Manage computer',
++  'devices.rc.name': 'Computer name',
++  'devices.rc.new': 'Create a personal cloud computer',
++  'devices.rc.pending': 'Waiting for RC to release resources. Check again shortly.',
++  'devices.rc.profile': 'Choose CPU, memory and storage',
++  'devices.rc.refresh': 'Refresh activity',
++  'devices.rc.release': 'Unbinding lets you assign this computer to another agent. Files are kept.',
++  'devices.rc.remove': 'Destroy…',
++  'devices.rc.resize': 'Apply resources',
++  'devices.rc.resources': 'Resources',
++  'devices.rc.suspend': 'Suspend and keep disks',
++  'devices.rc.unbind': 'Unbind',
++  'devices.rc.wake': 'Wake',
+   'devices.addDevice.button': 'Add device',
+   'devices.addDevice.cli.desc': 'For servers and machines without a screen',
+   'devices.addDevice.cli.title': 'Command line',
 diff --git a/src/business/client/features/ManagedDeviceCreateEntry.tsx b/src/business/client/features/ManagedDeviceCreateEntry.tsx
-index ac7f9c5a37..09955581d3 100644
+index ac7f9c5a37..cc5aff85b7 100644
 --- a/src/business/client/features/ManagedDeviceCreateEntry.tsx
 +++ b/src/business/client/features/ManagedDeviceCreateEntry.tsx
-@@ -1,6 +1,8 @@
+@@ -1,12 +1,16 @@
  'use client';
++import { useTranslation } from 'react-i18next';
 
  import type { DeviceScope, DeviceVisibility } from '@lobechat/types';
 +import { Button } from '@lobehub/ui';
@@ -957,7 +1501,14 @@ index ac7f9c5a37..09955581d3 100644
  import { memo } from 'react';
 
  export type ManagedDeviceCreateSurface = 'agent_env' | 'chat_switcher' | 'device_list';
-@@ -33,16 +35,20 @@ export interface ManagedDeviceCreateEntryProps {
+
+ export interface ManagedDeviceCreateEntryProps {
+   /** Initial display name when creating from a named context (such as an agent). */
++  agentId?: string;
+   defaultName?: string;
+   /** Runs right before opening the create or unlock flow (for example, closing a host menu). */
+   onBeforeOpen?: () => void;
+@@ -33,16 +37,21 @@ export interface ManagedDeviceCreateEntryProps {
    visibility?: DeviceVisibility;
  }
 
@@ -973,6 +1524,7 @@ index ac7f9c5a37..09955581d3 100644
 -
 -ManagedDeviceCreateEntry.displayName = 'ManagedDeviceCreateEntry';
 +const ManagedDeviceCreateEntry = memo<ManagedDeviceCreateEntryProps>((props) => {
++  const { t } = useTranslation('setting');
 +  const options = useRcProfiles(props.scope === 'personal');
 +  if (!options) return null;
 +  return (
@@ -983,18 +1535,19 @@ index ac7f9c5a37..09955581d3 100644
 +        openComputer({ ...props, options });
 +      }}
 +    >
-+      创建云电脑
++      {t('devices.rc.create')}
 +    </Button>
 +  );
 +});
 
  export default ManagedDeviceCreateEntry;
 diff --git a/src/business/client/features/ManagedDeviceResizeAction.tsx b/src/business/client/features/ManagedDeviceResizeAction.tsx
-index 7e2172e02f..0ce06b0955 100644
+index 7e2172e02f..c258567dbb 100644
 --- a/src/business/client/features/ManagedDeviceResizeAction.tsx
 +++ b/src/business/client/features/ManagedDeviceResizeAction.tsx
-@@ -1,6 +1,8 @@
+@@ -1,6 +1,9 @@
  'use client';
++import { useTranslation } from 'react-i18next';
 
  import type { DeviceListItem } from '@lobechat/types';
 +import { Button } from '@lobehub/ui';
@@ -1002,7 +1555,7 @@ index 7e2172e02f..0ce06b0955 100644
  import { memo } from 'react';
 
  export interface ManagedDeviceResizeActionProps {
-@@ -8,14 +10,14 @@ export interface ManagedDeviceResizeActionProps {
+@@ -8,14 +11,20 @@ export interface ManagedDeviceResizeActionProps {
    device: DeviceListItem;
  }
 
@@ -1016,11 +1569,17 @@ index 7e2172e02f..0ce06b0955 100644
 -
 -ManagedDeviceResizeAction.displayName = 'ManagedDeviceResizeAction';
 +const ManagedDeviceResizeAction = memo<ManagedDeviceResizeActionProps>(({ device }) => {
++  const { t } = useTranslation('setting');
 +  const options = useRcProfiles(device.scope === 'personal');
-+  if (!options || !/^rc-[a-f0-9]{32}$/.test(device.deviceId)) return null;
++  if (
++    !options?.registrations.includes(device.deviceId) ||
++    device.identitySource !== 'managed-cloud-device' ||
++    !/^rc-[a-f0-9]{32}$/.test(device.deviceId)
++  )
++    return null;
 +  return (
 +    <Button size="small" onClick={() => openComputer({ device, options })}>
-+      管理云电脑
++      {t('devices.rc.manage')}
 +    </Button>
 +  );
 +});
@@ -1028,19 +1587,24 @@ index 7e2172e02f..0ce06b0955 100644
  export default ManagedDeviceResizeAction;
 diff --git a/src/business/client/features/RcComputer.tsx b/src/business/client/features/RcComputer.tsx
 new file mode 100644
-index 0000000000..ffbfa8bb45
+index 0000000000..1afbb116d8
 --- /dev/null
 +++ b/src/business/client/features/RcComputer.tsx
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,326 @@
 +'use client';
++import { t as translate } from 'i18next';
++import { useTranslation } from 'react-i18next';
 +
 +import type { DeviceListItem } from '@lobechat/types';
 +import { createModal, useModalContext } from '@lobehub/ui';
 +import { Button, Flexbox, Input, Select } from '@lobehub/ui';
 +import { useState } from 'react';
-+import useSWR from 'swr';
++import useSWR, { mutate } from 'swr';
 +
 +import { createWorkspaceLambdaClient } from '@/libs/trpc/client';
++import { useUserStore } from '@/store/user';
++import { userProfileSelectors } from '@/store/user/selectors';
++import { useAgentStore } from '@/store/agent';
 +import { deviceService } from '@/services/device';
 +import { getDeviceStoreState } from '@/store/device';
 +
@@ -1051,11 +1615,36 @@ index 0000000000..ffbfa8bb45
 +type Options = NonNullable<Awaited<ReturnType<typeof loadProfiles>>>;
 +type Props = Partial<ManagedDeviceCreateEntryProps> & { device?: DeviceListItem; options: Options };
 +
-+export const useRcProfiles = (personal: boolean) =>
-+  useSWR(personal ? 'device/rcProfiles' : null, loadProfiles, { revalidateOnFocus: false }).data;
++export const useRcProfiles = (personal: boolean) => {
++  const userId = useUserStore(userProfileSelectors.userId);
++  return useSWR(personal && userId ? ['rc/profiles', userId] : null, loadProfiles, {
++    revalidateOnFocus: false,
++  }).data;
++};
 +
-+const ComputerForm = ({ defaultName, device, onCreated, options }: Props) => {
++const ComputerForm = ({
++  agentId: initialAgent,
++  defaultName,
++  device,
++  onCreated,
++  options,
++}: Props) => {
 +  const { close } = useModalContext();
++  const { t } = useTranslation('setting');
++  const [agentId, setAgentId] = useState(initialAgent);
++  const [confirmSuspend, setConfirmSuspend] = useState(false);
++  const userId = useUserStore(userProfileSelectors.userId);
++  const refreshAgent = useAgentStore((s) => s.internal_refreshAgentConfig);
++  const activity = useSWR(
++    device ? ['rc/activity', device.deviceId] : null,
++    () => client().getDeviceActivity.query({ deviceId: device!.deviceId }),
++    { refreshInterval: 5000, revalidateOnMount: true },
++  );
++  const active = Boolean(activity.data?.runningTopics.length);
++  const blocked = Boolean(
++    device && (activity.error || !activity.data || activity.isValidating || active),
++  );
++  const bindings = activity.data?.agents ?? [];
 +  const [name, setName] = useState(defaultName || 'Agent');
 +  const [profile, setProfile] = useState<string>();
 +  const [confirmation, setConfirmation] = useState('');
@@ -1069,14 +1658,12 @@ index 0000000000..ffbfa8bb45
 +      label:
 +        value +
 +        ' · ' +
-+        spec.cpuCores +
-+        ' CPU / ' +
-+        spec.memoryGiB +
-+        ' GiB RAM / ' +
-+        spec.storageGiB +
-+        ' GiB home / ' +
-+        options.dockerGiB +
-+        ' GiB Docker',
++        t('devices.rc.hardware', {
++          cpu: spec.cpuCores,
++          memory: spec.memoryGiB,
++          disk: spec.storageGiB,
++          docker: options.dockerGiB,
++        }),
 +      value,
 +    }));
 +
@@ -1088,9 +1675,22 @@ index 0000000000..ffbfa8bb45
 +      await operation();
 +      close();
 +    } catch (err) {
-+      setError(err instanceof Error ? err.message : 'RC operation failed');
++      const message = err instanceof Error ? err.message : '';
++      setError(
++        message.includes('RC_RUNNING')
++          ? t('devices.rc.busy')
++          : message.includes('RC_DEVICE_BOUND')
++            ? t('devices.rc.bound')
++            : message.includes('RC_AGENT_BOUND')
++              ? t('devices.rc.agentBusy')
++              : message === t('devices.rc.pending')
++                ? message
++                : t('devices.rc.failed'),
++      );
 +    } finally {
 +      setBusy(false);
++      void mutate(['rc/profiles', userId]).catch(() => undefined);
++      void activity.mutate().catch(() => undefined);
 +      void getDeviceStoreState()
 +        .refreshDevices()
 +        .catch(() => undefined);
@@ -1101,11 +1701,9 @@ index 0000000000..ffbfa8bb45
 +    const deviceId = device.deviceId;
 +    return (
 +      <Flexbox gap={12}>
-+        <strong>
-+          {deleting
-+            ? '正在销毁，请稍后刷新状态'
-+            : '永久删除云电脑、主目录和 Docker 数据。输入下方设备 ID 确认。'}
-+        </strong>
++        {active && <div role="alert">{t('devices.rc.busy')}</div>}
++        {activity.error && <div role="alert">{t('devices.rc.blocked')}</div>}
++        <strong>{deleting ? t('devices.rc.deleting') : t('devices.rc.destroyWarning')}</strong>
 +        <code>{deviceId}</code>
 +        {!deleting && (
 +          <Input value={confirmation} onChange={(e) => setConfirmation(e.target.value)} />
@@ -1113,7 +1711,7 @@ index 0000000000..ffbfa8bb45
 +        {error && <div role="alert">{error}</div>}
 +        <Button
 +          danger
-+          disabled={!deleting && confirmation !== deviceId}
++          disabled={blocked || bindings.length > 0 || (!deleting && confirmation !== deviceId)}
 +          loading={busy}
 +          onClick={() =>
 +            run(async () => {
@@ -1124,22 +1722,102 @@ index 0000000000..ffbfa8bb45
 +              });
 +              if (!result?.deleted) {
 +                setDeleting(true);
-+                throw new Error('等待 RC 释放资源，点击检查完成清理。');
++                throw new Error(t('devices.rc.pending'));
 +              }
 +            })
 +          }
 +        >
-+          {deleting ? '检查销毁状态' : '永久销毁'}
++          {deleting ? t('devices.rc.check') : t('devices.rc.destroy')}
 +        </Button>
 +      </Flexbox>
 +    );
 +  }
++  const activityNotice = device && (
++    <div role="status">
++      {activity.error
++        ? t('devices.rc.blocked')
++        : !activity.data
++          ? t('devices.rc.loading')
++          : active
++            ? t('devices.rc.busy')
++            : null}
++      {(activity.error || active) && (
++        <Button onClick={() => void activity.mutate()}>{t('devices.rc.refresh')}</Button>
++      )}
++    </div>
++  );
++  if (device && confirmSuspend)
++    return (
++      <Flexbox gap={12}>
++        <strong>{t('devices.rc.idle')}</strong>
++        {activityNotice}
++        {error && <div role="alert">{error}</div>}
++        <Button
++          danger
++          disabled={busy || blocked}
++          onClick={() =>
++            run(() =>
++              client().rcManage.mutate({
++                action: 'suspend',
++                confirm: true,
++                deviceId: device.deviceId,
++              }),
++            )
++          }
++        >
++          {t('devices.rc.confirmPause')}
++        </Button>
++      </Flexbox>
++    );
 +  const suspended = device?.managedPhase === 'suspended';
 +  return (
 +    <Flexbox gap={12}>
++      {activityNotice}
++      {bindings.length > 0 && <div>{t('devices.rc.bound')}</div>}
++      {!device && (
++        <>
++          <div>{t('devices.rc.createHelp')}</div>
++          <Select
++            disabled={!!initialAgent}
++            placeholder={t('devices.rc.agent')}
++            value={agentId}
++            options={options.personalAgents.map((a) => ({
++              value: a.id,
++              label: a.name || a.title || a.id,
++            }))}
++            onChange={(value) => setAgentId(value as string)}
++          />
++        </>
++      )}
++      {device &&
++        bindings.map((agent) => (
++          <Flexbox gap={8} key={agent.id}>
++            <strong>
++              {t('devices.rc.boundTo', { agent: agent.name || agent.title || agent.id })}
++            </strong>
++            <div>{t('devices.rc.release')}</div>
++            <Button
++              disabled={busy || blocked}
++              onClick={() =>
++                run(async () => {
++                  await client().rcManage.mutate({
++                    action: 'unbind',
++                    agentId: agent.id,
++                    deviceId: device.deviceId,
++                  });
++                  await refreshAgent(agent.id).catch(() => undefined);
++                  await activity.mutate().catch(() => undefined);
++                })
++              }
++            >
++              {t('devices.rc.unbind')}
++            </Button>
++          </Flexbox>
++        ))}
++
 +      {!device && (
 +        <Input
-+          aria-label="云电脑名称"
++          aria-label={t('devices.rc.name')}
 +          maxLength={80}
 +          value={name}
 +          onChange={(e) => setName(e.target.value)}
@@ -1147,9 +1825,9 @@ index 0000000000..ffbfa8bb45
 +      )}
 +      {(!device || suspended) && (
 +        <Select
-+          aria-label="资源规格"
++          aria-label={t('devices.rc.resources')}
 +          options={choices}
-+          placeholder="选择 CPU、内存和存储"
++          placeholder={t('devices.rc.profile')}
 +          style={{ width: '100%' }}
 +          value={profile}
 +          onChange={(next) => setProfile(next as string)}
@@ -1158,29 +1836,31 @@ index 0000000000..ffbfa8bb45
 +      {error && <div role="alert">{error}</div>}
 +      {!device ? (
 +        <Button
-+          disabled={!profile || !name.trim()}
++          disabled={!profile || !agentId || !name.trim()}
 +          loading={busy}
 +          type="primary"
 +          onClick={() =>
 +            run(async () => {
 +              const created = await client().rcCreate.mutate({
++                agentId: agentId!,
 +                name: name.trim(),
 +                profile: profile!,
 +              });
 +              await getDeviceStoreState()
 +                .refreshDevices()
 +                .catch(() => undefined);
++              await refreshAgent(agentId!).catch(() => undefined);
 +              onCreated?.(created);
 +            })
 +          }
 +        >
-+          {onCreated ? '确认创建并选择' : '确认创建'}
++          {t('devices.rc.createBind')}
 +        </Button>
 +      ) : (
 +        <Flexbox horizontal gap={8} wrap={'wrap'}>
 +          {suspended && (
 +            <Button
-+              disabled={busy || !profile}
++              disabled={busy || blocked || !profile}
 +              onClick={() =>
 +                run(() =>
 +                  client().rcManage.mutate({
@@ -1191,7 +1871,7 @@ index 0000000000..ffbfa8bb45
 +                )
 +              }
 +            >
-+              应用规格
++              {t('devices.rc.resize')}
 +            </Button>
 +          )}
 +          {suspended || device.managedPhase === 'failed' ? (
@@ -1203,22 +1883,19 @@ index 0000000000..ffbfa8bb45
 +                )
 +              }
 +            >
-+              唤醒
++              {t('devices.rc.wake')}
 +            </Button>
 +          ) : (
-+            <Button
-+              disabled={busy}
-+              onClick={() =>
-+                run(() =>
-+                  client().rcManage.mutate({ action: 'suspend', deviceId: device.deviceId }),
-+                )
-+              }
-+            >
-+              暂停并保留磁盘
++            <Button disabled={busy || blocked} onClick={() => setConfirmSuspend(true)}>
++              {t('devices.rc.suspend')}
 +            </Button>
 +          )}
-+          <Button danger disabled={busy} onClick={() => setConfirmDelete(true)}>
-+            销毁…
++          <Button
++            danger
++            disabled={busy || blocked || bindings.length > 0}
++            onClick={() => setConfirmDelete(true)}
++          >
++            {t('devices.rc.remove')}
 +          </Button>
 +        </Flexbox>
 +      )}
@@ -1233,8 +1910,10 @@ index 0000000000..ffbfa8bb45
 +    footer: null,
 +    maskClosable: false,
 +    title: props.device
-+      ? '管理云电脑 · ' + (props.device.friendlyName || props.device.deviceId)
-+      : '创建个人云电脑',
++      ? translate('devices.rc.manage', { ns: 'setting' }) +
++        ' · ' +
++        (props.device.friendlyName || props.device.deviceId)
++      : translate('devices.rc.new', { ns: 'setting' }),
 +    width: 'min(90vw, 540px)',
 +  });
 +}
@@ -1268,6 +1947,56 @@ index 06d1aaebdf..1b6f126a8d 100644
 +  const options = useRcProfiles(input.scope === 'personal');
 +  return options ? { locked: false, open: () => openComputer({ options }) } : null;
 +};
+diff --git a/src/features/ChatInput/ControlBar/HeteroDeviceSwitcher.tsx b/src/features/ChatInput/ControlBar/HeteroDeviceSwitcher.tsx
+index 2e1373b77a..4cf6d02b19 100644
+--- a/src/features/ChatInput/ControlBar/HeteroDeviceSwitcher.tsx
++++ b/src/features/ChatInput/ControlBar/HeteroDeviceSwitcher.tsx
+@@ -674,6 +674,7 @@ const HeteroDeviceSwitcher = memo<HeteroDeviceSwitcherProps>(({ agentId, placeme
+   // joins the same pool and the conversation switches to it once created.
+   const cloudMachineCreateFooter = (
+     <ManagedDeviceCreateEntry
++      agentId={agentId}
+       defaultName={agentDefaultDeviceName}
+       placement={'menuFooter'}
+       scope={isWorkspaceAgent ? 'workspace' : 'personal'}
+@@ -932,6 +933,7 @@ const HeteroDeviceSwitcher = memo<HeteroDeviceSwitcherProps>(({ agentId, placeme
+           above desktop download on web so cloud conversion leads the flow. */}
+       {showCloudMachineCard ? (
+         <ManagedDeviceCreateEntry
++          agentId={agentId}
+           defaultName={agentDefaultDeviceName}
+           placement={'menu'}
+           scope={isWorkspaceAgent ? 'workspace' : 'personal'}
+diff --git a/src/features/ChatInput/hooks/useSelectExecutionTarget.ts b/src/features/ChatInput/hooks/useSelectExecutionTarget.ts
+index e1ebdc0310..fbce9e27ad 100644
+--- a/src/features/ChatInput/hooks/useSelectExecutionTarget.ts
++++ b/src/features/ChatInput/hooks/useSelectExecutionTarget.ts
+@@ -1,4 +1,5 @@
+ 'use client';
++import { deviceService } from '@/services/device';
+
+ import { isDesktop } from '@lobechat/const';
+ import type { DeviceExecutionTarget } from '@lobechat/types';
+@@ -110,6 +111,19 @@ export const useSelectExecutionTarget = (
+         target === 'device' && deviceId
+           ? deviceSelectors.getDeviceById(deviceId)(getDeviceStoreState())
+           : undefined;
++      if (pickedDevice?.identitySource === 'managed-cloud-device' && deviceId &&
++          /^rc-[a-f0-9]{32}$/.test(deviceId)) {
++        try {
++          const activity = await deviceService.getDeviceActivity({ deviceId });
++          if (isWorkspaceAgent || activity.agents.some((agent) => agent.id !== agentId)) {
++            if (!options?.silent) toast.error(t('devices.rc.bound',{ns:'setting'}));
++            return false;
++          }
++        } catch {
++          if (!options?.silent) toast.error(t('devices.rc.blocked',{ns:'setting'}));
++          return false;
++        }
++      }
+       const picksThisMachine =
+         target === 'local' ||
+         (!!deviceId &&
 diff --git a/src/features/DeviceManager/DeviceManager.tsx b/src/features/DeviceManager/DeviceManager.tsx
 index 8e2fff75fd..17d4492030 100644
 --- a/src/features/DeviceManager/DeviceManager.tsx
@@ -1301,10 +2030,25 @@ index 8e2fff75fd..17d4492030 100644
    const isManagedFeatured = showManagedDeviceCreate && managedFeatured;
 
 diff --git a/src/features/DeviceManager/useDeviceMenuItems.tsx b/src/features/DeviceManager/useDeviceMenuItems.tsx
-index c4f87157d0..6f5820e243 100644
+index c4f87157d0..39b34e26c0 100644
 --- a/src/features/DeviceManager/useDeviceMenuItems.tsx
 +++ b/src/features/DeviceManager/useDeviceMenuItems.tsx
-@@ -191,13 +191,17 @@ export const useDeviceMenuItems = ({
+@@ -1,5 +1,6 @@
+ 'use client';
+
++import { useRcProfiles } from '@/business/client/features/RcComputer';
+ import type { DeviceListItem } from '@lobechat/types';
+ import { confirmModal, Icon } from '@lobehub/ui';
+ import { EyeOffIcon, GlobeIcon, PauseCircleIcon, Share2Icon, Trash2Icon } from 'lucide-react';
+@@ -39,6 +40,7 @@ export const useDeviceMenuItems = ({
+   const { t } = useTranslation('setting');
+   const { t: tCommon } = useTranslation('common');
+   const canEdit = useCanEditDevice()(device);
++  const rcEnabled = useRcProfiles(device.scope === 'personal' && device.identitySource === 'managed-cloud-device');
+   const currentUserId = useUserStore(userProfileSelectors.userId);
+   const { removeDevice, setVisibility } = useDeviceCardMutations(device.scope);
+   const isGovernanceOnly = !!adminGovernance?.governanceOnly;
+@@ -191,13 +193,17 @@ export const useDeviceMenuItems = ({
            ...visibilityItems,
            ...adminSuspendItem,
            ...shareItems,
@@ -1315,7 +2059,7 @@ index c4f87157d0..6f5820e243 100644
 -            label: t('devices.actions.remove'),
 -            onClick: handleRemove,
 -          },
-+          ...(/^rc-[a-f0-9]{32}$/.test(device.deviceId)
++          ...(rcEnabled?.registrations.includes(device.deviceId) && /^rc-[a-f0-9]{32}$/.test(device.deviceId)
 +            ? []
 +            : [
 +                {
@@ -1330,7 +2074,7 @@ index c4f87157d0..6f5820e243 100644
        : [];
 
 diff --git a/src/features/HeterogeneousAgent/ExecutionEnvironment/EnvironmentTargetSelect.tsx b/src/features/HeterogeneousAgent/ExecutionEnvironment/EnvironmentTargetSelect.tsx
-index 7d4e8f95ad..37d769897f 100644
+index 7d4e8f95ad..fedddc7c37 100644
 --- a/src/features/HeterogeneousAgent/ExecutionEnvironment/EnvironmentTargetSelect.tsx
 +++ b/src/features/HeterogeneousAgent/ExecutionEnvironment/EnvironmentTargetSelect.tsx
 @@ -1,4 +1,5 @@
@@ -1357,3 +2101,11 @@ index 7d4e8f95ad..37d769897f 100644
    const { data: devices, isConfirmed, isLoading } = useDeviceList();
 
    const builtin = !providerType;
+@@ -311,6 +311,7 @@ const EnvironmentTargetSelect = ({
+       ? [
+           actionGroup(
+             <ManagedDeviceCreateEntry
++              agentId={agentId}
+               defaultName={agent ? agentDisplayName(agent, '') || undefined : undefined}
+               placement={'menuFooter'}
+               scope={isWorkspaceAgent ? 'workspace' : 'personal'}
