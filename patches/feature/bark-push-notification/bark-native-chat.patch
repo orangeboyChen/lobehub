@@ -1,0 +1,162 @@
+diff --git a/apps/server/src/services/notification/__tests__/notifyUser.test.ts b/apps/server/src/services/notification/__tests__/notifyUser.test.ts
+index 5e5ece21c0..68d31bc16a 100644
+--- a/apps/server/src/services/notification/__tests__/notifyUser.test.ts
++++ b/apps/server/src/services/notification/__tests__/notifyUser.test.ts
+@@ -155,10 +155,26 @@ describe('notifyUser', () => {
+   });
+ 
+   it.each([
+-    { actionUrl: '/agent/a1/t1', appUrl: 'https://app.example.com' },
+-    { actionUrl: '/agent/a1/t1', appUrl: undefined },
+-    { actionUrl: undefined, appUrl: undefined },
+-  ])('opens the native app and preserves the inbox action: %o', async ({ actionUrl, appUrl }) => {
++    {
++      actionUrl: '/agent/a1/t1',
++      appUrl: 'https://app.example.com',
++      url: 'com.lobehub.app://chat?session=a1&topic=t1',
++    },
++    {
++      actionUrl: '/agent/a1/t1',
++      appUrl: undefined,
++      url: 'com.lobehub.app://chat?session=a1&topic=t1',
++    },
++    {
++      actionUrl: '/agent/a1/t%26x%3D1%3F%23',
++      appUrl: undefined,
++      url: 'com.lobehub.app://chat?session=a1&topic=t%26x%3D1%3F%23',
++    },
++    { actionUrl: '/agent/a2/t1', appUrl: undefined, url: 'com.lobehub.app://' },
++    { actionUrl: '/agent/a1/%ZZ', appUrl: undefined, url: 'com.lobehub.app://' },
++    { actionUrl: '/agent/a1', appUrl: undefined, url: 'com.lobehub.app://' },
++    { actionUrl: undefined, appUrl: undefined, url: 'com.lobehub.app://' },
++  ])('opens the native app and preserves the inbox action: %o', async ({ actionUrl, appUrl, url }) => {
+     process.env.BARK_KEY = 'my-key';
+     const fetchMock = vi.fn().mockResolvedValue(okResponse());
+     vi.stubGlobal('fetch', fetchMock);
+@@ -171,7 +187,7 @@ describe('notifyUser', () => {
+     expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({
+       body: 'Here is your summary.',
+       title: 'Agent run finished',
+-      url: 'com.lobehub.app://',
++      url,
+     });
+     expect(mockCreate).toHaveBeenCalledWith(expect.objectContaining({ actionUrl }));
+     expect(mockCreateDelivery).toHaveBeenCalledWith(
+@@ -185,6 +201,20 @@ describe('notifyUser', () => {
+     );
+   });
+ 
++  it('preserves an explicit native approval link and the inbox conversation', async () => {
++    process.env.BARK_KEY = 'my-key';
++    const fetchMock = vi.fn().mockResolvedValue(okResponse());
++    vi.stubGlobal('fetch', fetchMock);
++    const { notifyUser } = await load();
++    const actionUrl = '/agent/a1/t1';
++    const nativeApprovalUrl = 'https://app.example.com/agent-approval?reviewToken=synthetic';
++
++    await notifyUser({ ...baseParams, actionUrl }, { nativeApprovalUrl });
++
++    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toMatchObject({ url: nativeApprovalUrl });
++    expect(mockCreate).toHaveBeenCalledWith(expect.objectContaining({ actionUrl }));
++  });
++
+   it('skips both the row and the push when the dedupe key already sent', async () => {
+     process.env.BARK_KEY = 'my-key';
+     const fetchMock = vi.fn().mockResolvedValue(okResponse());
+diff --git a/packages/business-server/src/notification/index.ts b/packages/business-server/src/notification/index.ts
+index 8ee8da02fb..b2c79b7406 100644
+--- a/packages/business-server/src/notification/index.ts
++++ b/packages/business-server/src/notification/index.ts
+@@ -9,6 +9,7 @@ import { resolveAgentPushMeta } from './agentMeta';
+ import { isBarkConfigured, isBarkRecipient, sendBarkNotification } from './bark';
+ import { stripMarkdown } from './format';
+ import { resolvePresentation } from './levels';
++import { buildNativeChatUrl } from './nativeChatLink';
+ import { resolvePushEnabled } from './settings';
+ 
+ const log = debug('lobe-notification');
+@@ -144,8 +145,10 @@ export const notifyUser = async (
+       // one line of plain text — including the title, since an agent name is
+       // user-authored and a stray `**` there would reach the lock screen too.
+       title: stripMarkdown(agent.name ?? params.title),
+-      // Open the native app; its public scheme does not document a topic route.
+-      url: options.nativeApprovalUrl ?? 'com.lobehub.app://',
++      // Native review keeps precedence; ordinary pushes open their conversation.
++      url:
++        options.nativeApprovalUrl ??
++        buildNativeChatUrl(params.actionUrl, params.metadata?.agent?.id),
+     });
+ 
+     await model.createDelivery({
+diff --git a/packages/business-server/src/notification/nativeChatLink.node-test.mts b/packages/business-server/src/notification/nativeChatLink.node-test.mts
+new file mode 100644
+index 0000000000..8853568086
+--- /dev/null
++++ b/packages/business-server/src/notification/nativeChatLink.node-test.mts
+@@ -0,0 +1,38 @@
++import assert from 'node:assert/strict';
++import { test } from 'node:test';
++
++import { buildNativeChatUrl } from './nativeChatLink.ts';
++
++test('encodes both canonical conversation segments exactly once', () => {
++  const agentId = 'a&=1';
++  const topicId = 't?=#%';
++  const result = buildNativeChatUrl('/agent/a%26%3D1/t%3F%3D%23%25', agentId);
++  assert.equal(result, 'com.lobehub.app://chat?session=a%26%3D1&topic=t%3F%3D%23%25');
++  assert.equal(new URL(result).searchParams.get('session'), agentId);
++  assert.equal(new URL(result).searchParams.get('topic'), topicId);
++  assert.equal(buildNativeChatUrl('/agent/a1/t1'), 'com.lobehub.app://chat?session=a1&topic=t1');
++});
++
++test('falls back to the app root for missing, malformed or inconsistent conversation context', () => {
++  for (const actionUrl of [
++    undefined,
++    '',
++    '/agent/a1',
++    '/agent/a1/',
++    '/agent//t1',
++    '/agent/a1/t1/extra',
++    '/agent/a1/t1?other=true',
++    '/agent/a1/t1#other',
++    '/agent/a1/%ZZ',
++    '/agent/a1/%00',
++    '/agent/a1/%2F',
++    '/agent/a1/..',
++    '/agent/a1/%20',
++    '//example.com/agent/a1/t1',
++    'https://example.com/agent/a1/t1',
++    'com.lobehub.app://chat?session=a1&topic=t1',
++  ]) {
++    assert.equal(buildNativeChatUrl(actionUrl), 'com.lobehub.app://', actionUrl);
++  }
++  assert.equal(buildNativeChatUrl('/agent/a1/t1', 'other-agent'), 'com.lobehub.app://');
++});
+diff --git a/packages/business-server/src/notification/nativeChatLink.ts b/packages/business-server/src/notification/nativeChatLink.ts
+new file mode 100644
+index 0000000000..5cded0c2bf
+--- /dev/null
++++ b/packages/business-server/src/notification/nativeChatLink.ts
+@@ -0,0 +1,22 @@
++const NATIVE_APP_ROOT = 'com.lobehub.app://';
++
++/** Only the canonical, server-generated conversation route carries both IDs. */
++export const buildNativeChatUrl = (actionUrl?: string, metadataAgentId?: string): string => {
++  const match = actionUrl?.match(/^\/agent\/([^/?#]+)\/([^/?#]+)$/);
++  if (!match) return NATIVE_APP_ROOT;
++
++  try {
++    const agentId = decodeURIComponent(match[1]);
++    const topicId = decodeURIComponent(match[2]);
++    const validId = (id: string) =>
++      id.length > 0 && id !== '.' && id !== '..' && !/[\s\p{Cc}\/\\]/u.test(id);
++
++    if (!validId(agentId) || !validId(topicId)) return NATIVE_APP_ROOT;
++    if (metadataAgentId !== undefined && metadataAgentId !== agentId) return NATIVE_APP_ROOT;
++
++    return `${NATIVE_APP_ROOT}chat?session=${encodeURIComponent(agentId)}&topic=${encodeURIComponent(topicId)}`;
++  } catch {
++    // Invalid percent escapes or malformed Unicode are not conversation IDs.
++    return NATIVE_APP_ROOT;
++  }
++};

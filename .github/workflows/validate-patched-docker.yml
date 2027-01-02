@@ -88,6 +88,10 @@ jobs:
         working-directory: source
         run: node --experimental-strip-types --test packages/business-server/src/agent-run/ossNativeApprovalPolicy.node-test.mts
 
+      - name: Test native Bark chat links
+        working-directory: source
+        run: node --experimental-strip-types --test packages/business-server/src/notification/nativeChatLink.node-test.mts
+
       - name: Set up upstream pnpm
         uses: pnpm/action-setup@v6
         with:
@@ -109,7 +113,8 @@ jobs:
             apps/server/src/services/agentRuntime/__tests__/executeStep.test.ts \
             apps/server/src/services/agentRuntime/__tests__/ParkedInterventionExpiry.db.test.ts \
             apps/server/src/routers/lambda/__tests__/aiAgent.heteroIntervention.test.ts \
-            apps/server/src/services/notification/__tests__/slots.test.ts
+            apps/server/src/services/notification/__tests__/slots.test.ts \
+            apps/server/src/services/notification/__tests__/notifyUser.test.ts
 
       - name: Build Docker image without pushing
         working-directory: source
