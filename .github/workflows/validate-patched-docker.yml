@@ -19,6 +19,17 @@ env:
   UPSTREAM_REPOSITORY: lobehub/lobehub
 
 jobs:
+  repair-lifecycle:
+    name: Test patch repair PR lifecycle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: node --test .github/scripts/patch-repair-pr.test.cjs
+
   docker-build:
     name: Build patched Docker image
     runs-on: ubuntu-latest

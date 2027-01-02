@@ -89,25 +89,36 @@ jobs:
       - patch-validation
       - prepare
       - build
-    if: always() && (needs.patch-validation.result == 'failure' || needs.build.result == 'failure')
+    if: always() && github.ref_name == 'patch/patched-docker-release' && (needs.patch-validation.result == 'failure' || needs.build.result == 'failure')
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+      issues: write
+      pull-requests: write
+    concurrency:
+      group: patch-repair-mutations
+      cancel-in-progress: false
     steps:
-      - name: Checkout automation repository
+      - name: Checkout latest patch branch
         uses: actions/checkout@v6
         with:
+          ref: patch/patched-docker-release
           path: automation
+          fetch-depth: 0
 
-      - name: Restore existing repair branch
-        working-directory: automation
-        run: |
-          set -euo pipefail
-
-          branch='codex/repair-patches'
-          if git ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
-            git fetch origin "$branch"
-            git switch --track "origin/$branch"
-          fi
+      - name: Find and label existing repair pull request
+        id: existing-pr
+        uses: actions/github-script@v8
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const { findOrLabelRepair } = require(`${process.env.GITHUB_WORKSPACE}/automation/.github/scripts/patch-repair-pr.cjs`);
+            const pull = await findOrLabelRepair(github, context.repo);
+            core.setOutput('exists', String(Boolean(pull)));
+            if (pull) core.info(`An open repair pull request already exists: ${pull.html_url}`);
+            core.exportVariable('REPAIR_BRANCH', `codex/repair-patches-${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}`);
 
       - name: Select repair target
         id: repair-target
@@ -150,20 +161,6 @@ jobs:
           ref: ${{ steps.repair-target.outputs.ref }}
           path: source
 
-      - name: Find an existing repair pull request
-        id: existing-pr
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          repair_pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head codex/repair-patches --base "$GITHUB_REF_NAME" --state open --json url --jq '.[0].url')"
-          if [ -n "$repair_pr" ]; then
-            echo 'exists=true' >> "$GITHUB_OUTPUT"
-            echo "url=$repair_pr" >> "$GITHUB_OUTPUT"
-            echo "An open repair pull request already exists: $repair_pr"
-          else
-            echo 'exists=false' >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Check whether AI repair is enabled
         id: configuration
         run: |
@@ -187,7 +184,9 @@ jobs:
         if: steps.configuration.outputs.enabled == 'true' && steps.existing-pr.outputs.exists != 'true'
         working-directory: automation
         run: |
-          printf '%s\n' '{"number":null,"title":null,"body":null,"state":null,"baseRefName":"'"$GITHUB_REF_NAME"'","headRefName":"codex/repair-patches","author":null,"url":null}' > .codex-repair-pr-context.json
+          jq -n --arg base 'patch/patched-docker-release' --arg head "$REPAIR_BRANCH" \
+            '{number:null,title:null,body:null,state:null,baseRefName:$base,headRefName:$head,author:null,url:null}' \
+            > .codex-repair-pr-context.json
 
       - name: Ask Codex to repair patches
         if: steps.configuration.outputs.enabled == 'true' && steps.existing-pr.outputs.exists != 'true'
@@ -232,31 +231,32 @@ jobs:
         run: |
           set -euo pipefail
 
-          branch='codex/repair-patches'
-          existing_pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --base "$GITHUB_REF_NAME" --state open --json url --jq '.[0].url')"
-
+          branch="$REPAIR_BRANCH"
+          current_base="$(git ls-remote --heads origin refs/heads/patch/patched-docker-release | awk '{print $1}')"
+          [ "$current_base" = "$(git rev-parse HEAD)" ] || {
+            echo 'Patch base advanced during repair; waiting for the next run.' >&2
+            exit 1
+          }
           repair_files=(patches README.md README.zh.md)
-          if git diff --quiet -- "${repair_files[@]}" && \
-            git diff --quiet "origin/$GITHUB_REF_NAME...HEAD" -- "${repair_files[@]}"; then
-            if [ -n "$existing_pr" ]; then
-              echo "Existing repair pull request is already valid: $existing_pr"
-              exit 0
-            fi
-
+          if git diff --quiet -- "${repair_files[@]}"; then
             echo "Codex did not produce a patch change" >&2
             exit 1
           fi
 
           git config user.name "codex"
           git config user.email "codex@users.noreply.github.com"
-          if ! git branch --show-current | grep -Fxq "$branch"; then
-            git switch -c "$branch"
-          fi
+          git switch -c "$branch"
           git add "${repair_files[@]}"
-          if ! git diff --cached --quiet; then
-            git commit -m "fix(patches): repair upstream canary conflicts"
+          git commit -m "fix(patches): repair upstream canary conflicts"
+          # This ref is unique to this workflow attempt; never reuse or overwrite a ref.
+          if git ls-remote --exit-code --heads origin "refs/heads/$branch"; then
+            echo "Repair branch unexpectedly exists: $branch" >&2
+            exit 1
+          else
+            status=$?
+            [ "$status" = 2 ] || exit "$status"
           fi
-          git push origin "$branch"
+          git push --force-with-lease="refs/heads/$branch:" origin "HEAD:refs/heads/$branch"
 
           summary_file='.codex-repair-pr.md'
           default_title='fix(patches): repair upstream canary conflicts'
@@ -273,19 +273,13 @@ jobs:
             pr_body_args=(--body 'Codex repaired patches against the failed validation or release-build target. The workflow revalidated the complete patch set before creating this PR.')
           fi
 
-          if [ -z "$existing_pr" ]; then
-            gh pr create --repo "$GITHUB_REPOSITORY" \
-              --base "$GITHUB_REF_NAME" \
-              --head "$branch" \
-              --reviewer orangeboyChen \
-              --title "$pr_title" \
-              "${pr_body_args[@]}"
-          else
-            gh pr edit "$existing_pr" \
-              --title "$pr_title" \
-              "${pr_body_args[@]}"
-            echo "Updated existing repair pull request: $existing_pr"
-          fi
+          gh pr create --repo "$GITHUB_REPOSITORY" \
+            --base patch/patched-docker-release \
+            --head "$branch" \
+            --label patch-repair \
+            --reviewer orangeboyChen \
+            --title "$pr_title" \
+            "${pr_body_args[@]}"
 
   prepare:
     name: Resolve Versions
