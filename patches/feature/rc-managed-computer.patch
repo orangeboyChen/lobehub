@@ -366,7 +366,7 @@ index 0000000000..0a2b981bbb
 +});
 diff --git a/apps/server/src/services/rc/index.ts b/apps/server/src/services/rc/index.ts
 new file mode 100644
-index 0000000000..02eb2d0749
+index 0000000000..cc49ec2266
 --- /dev/null
 +++ b/apps/server/src/services/rc/index.ts
 @@ -0,0 +1,228 @@
@@ -473,7 +473,7 @@ index 0000000000..02eb2d0749
 +    }
 +    const existing = await tx.select({ id: devices.id }).from(devices).where(owned(userId));
 +    if (existing.length >= client.config.maxDevices)
-+      throw new TRPCError({ code: 'CONFLICT', message: 'RC quota reached' });
++      throw new TRPCError({ code: 'CONFLICT', message: 'RC_QUOTA' });
 +    const [env] = await tx
 +      .insert(environments)
 +      .values({
@@ -1409,10 +1409,10 @@ index 0000000000..d4f2754cff
 +  );
 +}
 diff --git a/locales/en-US/setting.json b/locales/en-US/setting.json
-index 285d1d02fe..85eaf3e1f0 100644
+index 285d1d02fe..f9721c7f69 100644
 --- a/locales/en-US/setting.json
 +++ b/locales/en-US/setting.json
-@@ -674,6 +674,37 @@
+@@ -674,6 +674,40 @@
    "devices.activity.runningTopics.empty": "Nothing is running on this device right now",
    "devices.activity.runningTopics.open": "Open topic",
    "devices.activity.runningTopics.title": "Running topics",
@@ -1434,6 +1434,9 @@ index 285d1d02fe..85eaf3e1f0 100644
 +  "devices.rc.hardware": "{{cpu}} cores / {{memory}} GiB RAM / {{disk}} GiB home / {{docker}} GiB Docker",
 +  "devices.rc.idle": "Suspending stops processes on this computer and keeps its disks. Save your work first.",
 +  "devices.rc.loading": "Checking device activity…",
++  "devices.rc.hostedHint": "This instance provides these computers through RC. Your administrator sets the profiles and limits.",
++  "devices.rc.hosted": "Self-hosted cloud machine",
++  "devices.rc.localLimit": "You have reached the computer limit set by your administrator. Release a computer or contact your administrator.",
 +  "devices.rc.manage": "Manage computer",
 +  "devices.rc.name": "Computer name",
 +  "devices.rc.new": "Create a personal cloud computer",
@@ -1451,10 +1454,10 @@ index 285d1d02fe..85eaf3e1f0 100644
    "devices.addDevice.cli.desc": "For servers and machines without a screen",
    "devices.addDevice.cli.title": "Command line",
 diff --git a/locales/zh-CN/setting.json b/locales/zh-CN/setting.json
-index 3ea173535c..b42c2a8d3b 100644
+index 3ea173535c..9a4e3cdb76 100644
 --- a/locales/zh-CN/setting.json
 +++ b/locales/zh-CN/setting.json
-@@ -673,6 +673,37 @@
+@@ -673,6 +673,40 @@
    "devices.activity.runningTopics.empty": "这台设备上暂时没有正在运行的话题",
    "devices.activity.runningTopics.open": "打开话题",
    "devices.activity.runningTopics.title": "运行中的话题",
@@ -1476,6 +1479,9 @@ index 3ea173535c..b42c2a8d3b 100644
 +  "devices.rc.hardware": "{{cpu}} 核 / {{memory}} GiB 内存 / {{disk}} GiB 主目录 / {{docker}} GiB Docker",
 +  "devices.rc.idle": "暂停会中断电脑上的进程，磁盘数据会保留。请先保存工作。",
 +  "devices.rc.loading": "正在检查设备活动…",
++  "devices.rc.hostedHint": "云电脑由本实例的 RC 集群提供，规格和数量由管理员设置。",
++  "devices.rc.hosted": "自托管云主机",
++  "devices.rc.localLimit": "已达到管理员设置的云电脑数量上限。请先释放设备或联系管理员。",
 +  "devices.rc.manage": "管理云电脑",
 +  "devices.rc.name": "云电脑名称",
 +  "devices.rc.new": "创建个人云电脑",
@@ -1719,10 +1725,10 @@ index 15c2b32198..4c69471165 100644
 
    await notifyRename(ctx.db, agentId, written.previous, updateData);
 diff --git a/packages/locales/src/default/setting.ts b/packages/locales/src/default/setting.ts
-index 2ccbd6e837..9f32b324f3 100644
+index 2ccbd6e837..d4d84cac37 100644
 --- a/packages/locales/src/default/setting.ts
 +++ b/packages/locales/src/default/setting.ts
-@@ -20,6 +20,37 @@ export default {
+@@ -20,6 +20,40 @@ export default {
    'connectorMarket.section.showAll': 'Show all',
    'connectorMarket.section.showLess': 'Show less',
    'connectorMarket.source': 'Source',
@@ -1744,6 +1750,9 @@ index 2ccbd6e837..9f32b324f3 100644
 +  'devices.rc.hardware': '{{cpu}} cores / {{memory}} GiB RAM / {{disk}} GiB home / {{docker}} GiB Docker',
 +  'devices.rc.idle': 'Suspending stops processes on this computer and keeps its disks. Save your work first.',
 +  'devices.rc.loading': 'Checking device activity…',
++  'devices.rc.hostedHint': 'This instance provides these computers through RC. Your administrator sets the profiles and limits.',
++  'devices.rc.hosted': 'Self-hosted cloud machine',
++  'devices.rc.localLimit': 'You have reached the computer limit set by your administrator. Release a computer or contact your administrator.',
 +  'devices.rc.manage': 'Manage computer',
 +  'devices.rc.name': 'Computer name',
 +  'devices.rc.new': 'Create a personal cloud computer',
@@ -1860,10 +1869,10 @@ index 7e2172e02f..c258567dbb 100644
  export default ManagedDeviceResizeAction;
 diff --git a/src/business/client/features/RcComputer.tsx b/src/business/client/features/RcComputer.tsx
 new file mode 100644
-index 0000000000..1afbb116d8
+index 0000000000..d285345469
 --- /dev/null
 +++ b/src/business/client/features/RcComputer.tsx
-@@ -0,0 +1,326 @@
+@@ -0,0 +1,328 @@
 +'use client';
 +import { t as translate } from 'i18next';
 +import { useTranslation } from 'react-i18next';
@@ -1956,9 +1965,11 @@ index 0000000000..1afbb116d8
 +            ? t('devices.rc.bound')
 +            : message.includes('RC_AGENT_BOUND')
 +              ? t('devices.rc.agentBusy')
-+              : message === t('devices.rc.pending')
-+                ? message
-+                : t('devices.rc.failed'),
++              : message.includes('RC_QUOTA')
++                ? t('devices.rc.localLimit')
++                : message === t('devices.rc.pending')
++                  ? message
++                  : t('devices.rc.failed'),
 +      );
 +    } finally {
 +      setBusy(false);
@@ -2191,15 +2202,19 @@ index 0000000000..1afbb116d8
 +  });
 +}
 diff --git a/src/business/client/hooks/useManagedDeviceCreateAction.ts b/src/business/client/hooks/useManagedDeviceCreateAction.ts
-index 06d1aaebdf..1b6f126a8d 100644
+index 06d1aaebdf..993793ffaa 100644
 --- a/src/business/client/hooks/useManagedDeviceCreateAction.ts
 +++ b/src/business/client/hooks/useManagedDeviceCreateAction.ts
-@@ -1,3 +1,4 @@
+@@ -1,21 +1,17 @@
 +import { openComputer, useRcProfiles } from '../features/RcComputer';
  import type { DeviceScope, DeviceVisibility } from '@lobechat/types';
 
  export interface ManagedDeviceCreateAction {
-@@ -7,15 +8,10 @@ export interface ManagedDeviceCreateAction {
+-  /** The plan stands in the way: opening leads to an upgrade instead. */
++  /** Native dropdown contract. Personal RC never routes to an upgrade. */
+   locked: boolean;
+-  /** Opens the create dialog, or the upgrade when locked. */
++  /** Opens the personal device dialog. */
    open: () => void;
  }
 
@@ -2221,10 +2236,26 @@ index 06d1aaebdf..1b6f126a8d 100644
 +  return options ? { locked: false, open: () => openComputer({ options }) } : null;
 +};
 diff --git a/src/features/ChatInput/ControlBar/HeteroDeviceSwitcher.tsx b/src/features/ChatInput/ControlBar/HeteroDeviceSwitcher.tsx
-index 2e1373b77a..4cf6d02b19 100644
+index 2e1373b77a..e1618acbbb 100644
 --- a/src/features/ChatInput/ControlBar/HeteroDeviceSwitcher.tsx
 +++ b/src/features/ChatInput/ControlBar/HeteroDeviceSwitcher.tsx
-@@ -674,6 +674,7 @@ const HeteroDeviceSwitcher = memo<HeteroDeviceSwitcherProps>(({ agentId, placeme
+@@ -18,6 +18,7 @@ import {
+ import { memo, type ReactNode, useCallback, useEffect, useState } from 'react';
+ import { useTranslation } from 'react-i18next';
+
++import { useRcProfiles } from '@/business/client/features/RcComputer';
+ import ManagedDeviceCreateEntry from '@/business/client/features/ManagedDeviceCreateEntry';
+ import { useHeteroDeviceBrainHint } from '@/business/client/heteroQuota/useHeteroDeviceBrainHint';
+ import InstantSwitch from '@/components/InstantSwitch';
+@@ -210,6 +211,7 @@ const HeteroDeviceSwitcher = memo<HeteroDeviceSwitcherProps>(({ agentId, placeme
+   const topicId = useTopicId();
+   const agentWorkspaceId = useAgentStore((s) => s.agentMap[agentId]?.workspaceId);
+   const isWorkspaceAgent = Boolean(agentWorkspaceId);
++  const hasPersonalRc = Boolean(useRcProfiles(!isWorkspaceAgent));
+   const agentVisibility = useAgentStore((s) => s.agentMap[agentId]?.visibility);
+   const agentDefaultDeviceName = useAgentStore((s) =>
+     s.agentMap[agentId] ? agentDisplayName(s.agentMap[agentId], '') || undefined : undefined,
+@@ -674,6 +676,7 @@ const HeteroDeviceSwitcher = memo<HeteroDeviceSwitcherProps>(({ agentId, placeme
    // joins the same pool and the conversation switches to it once created.
    const cloudMachineCreateFooter = (
      <ManagedDeviceCreateEntry
@@ -2232,7 +2263,22 @@ index 2e1373b77a..4cf6d02b19 100644
        defaultName={agentDefaultDeviceName}
        placement={'menuFooter'}
        scope={isWorkspaceAgent ? 'workspace' : 'personal'}
-@@ -932,6 +933,7 @@ const HeteroDeviceSwitcher = memo<HeteroDeviceSwitcherProps>(({ agentId, placeme
+@@ -771,9 +774,11 @@ const HeteroDeviceSwitcher = memo<HeteroDeviceSwitcherProps>(({ agentId, placeme
+           label={t('heteroAgent.executionTarget.sandbox')}
+           testId={'cloud-sandbox-row'}
+           badge={
+-            <Tag color={'green'} size={'small'} style={{ flex: 'none' }}>
+-              {t('heteroAgent.executionTarget.sandboxFreeTag')}
+-            </Tag>
++            hasPersonalRc ? undefined : (
++              <Tag color={'green'} size={'small'} style={{ flex: 'none' }}>
++                {t('heteroAgent.executionTarget.sandboxFreeTag')}
++              </Tag>
++            )
+           }
+           onClick={() => void handleSelectSandbox()}
+         />
+@@ -932,6 +937,7 @@ const HeteroDeviceSwitcher = memo<HeteroDeviceSwitcherProps>(({ agentId, placeme
            above desktop download on web so cloud conversion leads the flow. */}
        {showCloudMachineCard ? (
          <ManagedDeviceCreateEntry
@@ -2270,26 +2316,104 @@ index e1ebdc0310..fbce9e27ad 100644
        const picksThisMachine =
          target === 'local' ||
          (!!deviceId &&
+diff --git a/src/features/Conversation/WorkingSidebar/Overview/DeviceStatusSection.tsx b/src/features/Conversation/WorkingSidebar/Overview/DeviceStatusSection.tsx
+index 275f813a18..2e2606f4b8 100644
+--- a/src/features/Conversation/WorkingSidebar/Overview/DeviceStatusSection.tsx
++++ b/src/features/Conversation/WorkingSidebar/Overview/DeviceStatusSection.tsx
+@@ -1,5 +1,6 @@
+ 'use client';
+
++import { useRcProfiles } from '@/business/client/features/RcComputer';
+ import {
+   type DeviceListItem,
+   type DeviceMetricSeries,
+@@ -203,6 +204,9 @@ const DeviceStatusContent = ({ data, device, error }: DeviceStatusContentProps)
+   const [expanded, setExpanded] = useState(false);
+   const online = (device.channels ?? []).length > 0;
+   const isManaged = isManagedCloudDevice(device);
++  const selfHosted = useRcProfiles(
++    isManaged && device.scope === 'personal',
++  )?.registrations.includes(device.deviceId);
+   const managedStatus = getManagedDeviceStatus(device);
+   const usage = latestUsageView({ data, error });
+   const alert = usage.loading ? undefined : pickUsageAlert(usage.latest, usage.reportsDisk);
+@@ -246,7 +250,9 @@ const DeviceStatusContent = ({ data, device, error }: DeviceStatusContentProps)
+               style={{ background: presenceDotColor(managedStatus, online) }}
+             />
+             {isManaged && (
+-              <Tooltip title={t('devices.managed.badgeTooltip')}>
++              <Tooltip
++                title={selfHosted ? t('devices.rc.hostedHint') : t('devices.managed.badgeTooltip')}
++              >
+                 <span {...stylex.props(styles.cloudBadge)} data-testid={'overview-device-cloud'}>
+                   <Icon icon={CloudIcon} size={ICON_SIZE.xxs} />
+                 </span>
+diff --git a/src/features/DeviceManager/AddDeviceMenu.tsx b/src/features/DeviceManager/AddDeviceMenu.tsx
+index 93569856e7..70939d1a4f 100644
+--- a/src/features/DeviceManager/AddDeviceMenu.tsx
++++ b/src/features/DeviceManager/AddDeviceMenu.tsx
+@@ -52,7 +52,7 @@ const AddDeviceMenu = ({ onConnect, scope, visibility }: AddDeviceMenuProps) =>
+     ...(cloud
+       ? [
+           {
+-            desc: t('devices.addDevice.cloud.desc'),
++            desc: t('devices.rc.hostedHint'),
+             extra: cloud.locked ? (
+               <Tag size={'small'}>{t('devices.addDevice.upgrade')}</Tag>
+             ) : undefined,
+diff --git a/src/features/DeviceManager/DeviceDetailHeader.tsx b/src/features/DeviceManager/DeviceDetailHeader.tsx
+index b2019d85a1..43d18e5dab 100644
+--- a/src/features/DeviceManager/DeviceDetailHeader.tsx
++++ b/src/features/DeviceManager/DeviceDetailHeader.tsx
+@@ -1,5 +1,6 @@
+ 'use client';
+
++import { useRcProfiles } from '@/business/client/features/RcComputer';
+ import type { DeviceListItem } from '@lobechat/types';
+ import { isCodingPlanDevice, isManagedCloudDevice } from '@lobechat/types';
+ import {
+@@ -92,6 +93,9 @@ const DeviceDetailHeader = ({
+   const [editingName, setEditingName] = useState(false);
+
+   const isManaged = isManagedCloudDevice(device);
++  const selfHosted = useRcProfiles(
++    isManaged && device.scope === 'personal',
++  )?.registrations.includes(device.deviceId);
+   const managedStatus = getManagedDeviceStatus(device);
+   const online = (device.channels ?? []).length > 0;
+   const displayName = device.friendlyName || device.hostname || device.deviceId;
+@@ -200,7 +204,7 @@ const DeviceDetailHeader = ({
+             >
+               {statusLine}
+             </Text>
+-            {isManaged && <ManagedDeviceBadge />}
++            {isManaged && <ManagedDeviceBadge selfHosted={selfHosted} />}
+             {isCodingPlanDevice(device) && <CodingPlanDeviceBadge />}
+             {isCurrent && <Tag size={'small'}>{t('devices.currentBadge')}</Tag>}
+             {device.scope === 'workspace' && device.visibility === 'private' && (
 diff --git a/src/features/DeviceManager/DeviceManager.tsx b/src/features/DeviceManager/DeviceManager.tsx
-index 8e2fff75fd..17d4492030 100644
+index 8e2fff75fd..cd226ed541 100644
 --- a/src/features/DeviceManager/DeviceManager.tsx
 +++ b/src/features/DeviceManager/DeviceManager.tsx
-@@ -1,4 +1,5 @@
--'use client';
-+import { useRcProfiles } from '@/business/client/features/RcComputer';
-+('use client');
+@@ -1,5 +1,7 @@
+ 'use client';
 
++import { useRcProfiles } from '@/business/client/features/RcComputer';
++
  import { isDesktop } from '@lobechat/const';
  import type { DeviceListItem, DeviceScope, DeviceVisibility } from '@lobechat/types';
-@@ -49,7 +50,6 @@ import { ICON_DISPLAY_SIZE, ICON_SIZE } from '@/const/iconSize';
+ import { duplicateNameIdFragments } from '@lobechat/utils/deviceLabel';
+@@ -48,8 +50,8 @@ import VisibilityFilter from '@/components/VisibilityFilter';
+ import { ICON_DISPLAY_SIZE, ICON_SIZE } from '@/const/iconSize';
  import SettingsPageActions from '@/features/Settings/features/SettingsPageActions';
  import { useDeviceList } from '@/store/device';
- import { useElectronStore } from '@/store/electron';
--import { serverConfigSelectors, useServerConfigStore } from '@/store/serverConfig';
+-import { useElectronStore } from '@/store/electron';
+ import { serverConfigSelectors, useServerConfigStore } from '@/store/serverConfig';
++import { useElectronStore } from '@/store/electron';
  import { densityTokens } from '@/styles/density.stylex';
 
  import AddDeviceMenu from './AddDeviceMenu';
-@@ -317,11 +317,7 @@ const DeviceManager = memo<DeviceManagerProps>((props) => {
+@@ -317,11 +319,8 @@ const DeviceManager = memo<DeviceManagerProps>((props) => {
    const { onConnect, onOpenDevice, scope } = props;
    const { t } = useTranslation('setting');
    const isWorkspace = scope === 'workspace';
@@ -2298,10 +2422,83 @@ index 8e2fff75fd..17d4492030 100644
 -  const showManagedDeviceCreate = useServerConfigStore(
 -    serverConfigSelectors.enableBusinessFeatures,
 -  );
-+  const showManagedDeviceCreate = Boolean(useRcProfiles(!isWorkspace));
++  const rc = useRcProfiles(!isWorkspace);
++  const showManagedDeviceCreate = Boolean(rc);
    const managedFeatured = useManagedDeviceFeatured(scope);
    const isManagedFeatured = showManagedDeviceCreate && managedFeatured;
 
+@@ -526,8 +525,10 @@ const DeviceManager = memo<DeviceManagerProps>((props) => {
+     setUsageRefreshKey((k) => k + 1);
+     if (managedCount > 0 || (isWorkspace && isManagedFeatured)) void refreshManagedDeviceQuota();
+   };
++  // A personal provider offers capacity, not hosted billing analytics.
+   const showUsageTab =
+-    showManagedDeviceCreate && (managedCount > 0 || (isWorkspace && isManagedFeatured));
++    useServerConfigStore(serverConfigSelectors.enableBusinessFeatures) &&
++    (managedCount > 0 || (isWorkspace && isManagedFeatured));
+   const { activeTab, availableTabs, hasTabs } = resolveDeviceTabs({
+     codingPlanCount,
+     managedCount,
+@@ -586,9 +587,15 @@ const DeviceManager = memo<DeviceManagerProps>((props) => {
+     </Flexbox>
+   );
+
++  const hasSelfHostedCloud =
++    rc && managedDevices.some((d) => rc.registrations.includes(d.deviceId));
++  const cloudHint =
++    hasSelfHostedCloud || (rc && !managedCount)
++      ? t('devices.rc.hostedHint')
++      : t('devices.sections.cloudHint');
+   const activeTabHint =
+     activeTab === 'cloud'
+-      ? t('devices.sections.cloudHint')
++      ? cloudHint
+       : activeTab === 'codingPlan'
+         ? t('devices.sections.codingPlanHint')
+         : undefined;
+@@ -660,11 +667,7 @@ const DeviceManager = memo<DeviceManagerProps>((props) => {
+         key: 'cloud',
+         label: (
+           <Tooltip
+-            title={
+-              cloudQuotaPill.full
+-                ? t('devices.sections.cloudQuotaFullHint')
+-                : t('devices.sections.cloudHint')
+-            }
++            title={cloudQuotaPill.full ? t('devices.sections.cloudQuotaFullHint') : cloudHint}
+           >
+             <Flexbox horizontal align={'center'} gap={6}>
+               {t('devices.sections.cloud')}
+@@ -821,7 +824,7 @@ const DeviceManager = memo<DeviceManagerProps>((props) => {
+               {!hasTabs && (
+                 <Flexbox horizontal align={'center'} gap={8} justify={'space-between'}>
+                   <Text color={cssVar.colorTextTertiary} fontSize={12}>
+-                    {t('devices.sections.cloudHint')}
++                    {cloudHint}
+                   </Text>
+                   {cloudQuotaPill.hasLimit && !isFilteringCloud && (
+                     <span
+diff --git a/src/features/DeviceManager/ManagedDeviceBadge.tsx b/src/features/DeviceManager/ManagedDeviceBadge.tsx
+index d1b218382b..d4be94950d 100644
+--- a/src/features/DeviceManager/ManagedDeviceBadge.tsx
++++ b/src/features/DeviceManager/ManagedDeviceBadge.tsx
+@@ -5,13 +5,13 @@ import { CloudIcon } from 'lucide-react';
+ import { useTranslation } from 'react-i18next';
+
+ /** Marks a managed cloud device among the machines a user connected themselves. */
+-const ManagedDeviceBadge = () => {
++const ManagedDeviceBadge = ({ selfHosted = false }: { selfHosted?: boolean }) => {
+   const { t } = useTranslation('setting');
+
+   return (
+-    <Tooltip title={t('devices.managed.badgeTooltip')}>
++    <Tooltip title={selfHosted ? t('devices.rc.hostedHint') : t('devices.managed.badgeTooltip')}>
+       <Tag color={'info'} icon={<Icon icon={CloudIcon} />} size={'small'}>
+-        {t('devices.managed.badge')}
++        {selfHosted ? t('devices.rc.hosted') : t('devices.managed.badge')}
+       </Tag>
+     </Tooltip>
+   );
 diff --git a/src/features/DeviceManager/useDeviceMenuItems.tsx b/src/features/DeviceManager/useDeviceMenuItems.tsx
 index c4f87157d0..39b34e26c0 100644
 --- a/src/features/DeviceManager/useDeviceMenuItems.tsx
@@ -2347,17 +2544,18 @@ index c4f87157d0..39b34e26c0 100644
        : [];
 
 diff --git a/src/features/HeterogeneousAgent/ExecutionEnvironment/EnvironmentTargetSelect.tsx b/src/features/HeterogeneousAgent/ExecutionEnvironment/EnvironmentTargetSelect.tsx
-index 7d4e8f95ad..fedddc7c37 100644
+index 7d4e8f95ad..eac87bfb36 100644
 --- a/src/features/HeterogeneousAgent/ExecutionEnvironment/EnvironmentTargetSelect.tsx
 +++ b/src/features/HeterogeneousAgent/ExecutionEnvironment/EnvironmentTargetSelect.tsx
-@@ -1,4 +1,5 @@
--'use client';
-+import { useRcProfiles } from '@/business/client/features/RcComputer';
-+('use client');
+@@ -1,5 +1,7 @@
+ 'use client';
 
++import { useRcProfiles } from '@/business/client/features/RcComputer';
++
  import { isDesktop } from '@lobechat/const';
  import { HETEROGENEOUS_TYPE_LABELS } from '@lobechat/heterogeneous-agents';
-@@ -41,7 +42,6 @@ import { isHeterogeneousSandboxExecutionAvailable } from '@/helpers/executionTar
+ import {
+@@ -41,7 +43,6 @@ import { isHeterogeneousSandboxExecutionAvailable } from '@/helpers/executionTar
  import { useIsMobile } from '@/hooks/useIsMobile';
  import { useAgentStore } from '@/store/agent';
  import { useDeviceList } from '@/store/device';
@@ -2365,7 +2563,7 @@ index 7d4e8f95ad..fedddc7c37 100644
 
  import { getEnvironmentDeviceStatus, groupEnvironmentTargets } from './environmentTargets';
  import type { ExecutionScope, ScopedTarget } from './executionScope';
-@@ -130,7 +130,7 @@ const EnvironmentTargetSelect = ({
+@@ -130,7 +131,7 @@ const EnvironmentTargetSelect = ({
    const agent = useAgentStore((s) => s.agentMap[agentId]);
    const { canManageAgent } = useAgentManagementAccess(agentId);
    const isWorkspaceAgent = !!agent?.workspaceId;
@@ -2374,7 +2572,33 @@ index 7d4e8f95ad..fedddc7c37 100644
    const { data: devices, isConfirmed, isLoading } = useDeviceList();
 
    const builtin = !providerType;
-@@ -311,6 +311,7 @@ const EnvironmentTargetSelect = ({
+@@ -219,9 +220,11 @@ const EnvironmentTargetSelect = ({
+     local: { name: t('chat:heteroAgent.executionTarget.local') },
+     sandbox: {
+       extra: supportsSandbox ? (
+-        <Tag color={'green'} size={'small'}>
+-          {t('settingAgent.envPage.modes.sandbox.badge')}
+-        </Tag>
++        managedDevicesEnabled ? undefined : (
++          <Tag color={'green'} size={'small'}>
++            {t('settingAgent.envPage.modes.sandbox.badge')}
++          </Tag>
++        )
+       ) : (
+         <Text ellipsis fontSize={12} type={'secondary'}>
+           {t('chat:heteroAgent.executionTarget.sandboxUnsupported', {
+@@ -301,7 +304,9 @@ const EnvironmentTargetSelect = ({
+           {
+             label: groupLabel(
+               t('settingAgent.envPage.modes.cloud.title'),
+-              t('settingAgent.envPage.modes.cloud.desc'),
++              managedDevicesEnabled
++                ? t('devices.rc.hostedHint')
++                : t('settingAgent.envPage.modes.cloud.desc'),
+             ),
+             options: groups.cloud.map(deviceOption),
+           },
+@@ -311,6 +316,7 @@ const EnvironmentTargetSelect = ({
        ? [
            actionGroup(
              <ManagedDeviceCreateEntry

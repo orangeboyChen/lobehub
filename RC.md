@@ -1,5 +1,9 @@
 # RC managed computers (experimental, off by default)
 
+Personal RC computers use the native device pickers without a LobeHub Cloud subscription.
+The administrator sets profiles and the per-user device limit (`maxDevices`). Kubernetes quotas
+and available cluster capacity also apply. The separate cloud sandbox has its own availability.
+
 Use an isolated test installation first. Do not set `LOBE_RC_CONFIG` until the following prerequisites hold.
 Each new computer requires a personal agent. Creation registers and binds a fresh device in one
 database transaction. The agent and chat pickers use the current agent; Devices asks the owner to
