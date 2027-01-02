@@ -1409,10 +1409,10 @@ index 0000000000..d4f2754cff
 +  );
 +}
 diff --git a/locales/en-US/setting.json b/locales/en-US/setting.json
-index 285d1d02fe..f9721c7f69 100644
+index 285d1d02fe..d2a6bbf33a 100644
 --- a/locales/en-US/setting.json
 +++ b/locales/en-US/setting.json
-@@ -674,6 +674,40 @@
+@@ -674,6 +674,41 @@
    "devices.activity.runningTopics.empty": "Nothing is running on this device right now",
    "devices.activity.runningTopics.open": "Open topic",
    "devices.activity.runningTopics.title": "Running topics",
@@ -1431,13 +1431,14 @@ index 285d1d02fe..f9721c7f69 100644
 +  "devices.rc.destroy": "Destroy permanently",
 +  "devices.rc.destroyWarning": "Permanently delete this computer, its home directory and Docker data. Enter the full device ID below to confirm.",
 +  "devices.rc.failed": "Operation incomplete. Refresh device status and try again.",
-+  "devices.rc.hardware": "{{cpu}} cores / {{memory}} GiB RAM / {{disk}} GiB home / {{docker}} GiB Docker",
++  "devices.rc.storageHint": "Storage shown is for the home directory. Docker has a separate {{docker}} GiB volume.",
 +  "devices.rc.idle": "Suspending stops processes on this computer and keeps its disks. Save your work first.",
 +  "devices.rc.loading": "Checking device activity…",
 +  "devices.rc.hostedHint": "This instance provides these computers through RC. Your administrator sets the profiles and limits.",
 +  "devices.rc.hosted": "Self-hosted cloud machine",
 +  "devices.rc.localLimit": "You have reached the computer limit set by your administrator. Release a computer or contact your administrator.",
 +  "devices.rc.manage": "Manage computer",
++  "devices.rc.manageNamed": "Manage {{name}}",
 +  "devices.rc.name": "Computer name",
 +  "devices.rc.new": "Create a personal cloud computer",
 +  "devices.rc.pending": "Waiting for RC to release resources. Check again shortly.",
@@ -1454,10 +1455,10 @@ index 285d1d02fe..f9721c7f69 100644
    "devices.addDevice.cli.desc": "For servers and machines without a screen",
    "devices.addDevice.cli.title": "Command line",
 diff --git a/locales/zh-CN/setting.json b/locales/zh-CN/setting.json
-index 3ea173535c..9a4e3cdb76 100644
+index 3ea173535c..b3948c74e4 100644
 --- a/locales/zh-CN/setting.json
 +++ b/locales/zh-CN/setting.json
-@@ -673,6 +673,40 @@
+@@ -673,6 +673,41 @@
    "devices.activity.runningTopics.empty": "这台设备上暂时没有正在运行的话题",
    "devices.activity.runningTopics.open": "打开话题",
    "devices.activity.runningTopics.title": "运行中的话题",
@@ -1476,13 +1477,14 @@ index 3ea173535c..9a4e3cdb76 100644
 +  "devices.rc.destroy": "永久销毁",
 +  "devices.rc.destroyWarning": "永久删除云电脑及其主目录和 Docker 数据。输入下方完整设备 ID 确认。",
 +  "devices.rc.failed": "操作未完成，请刷新设备状态后重试。",
-+  "devices.rc.hardware": "{{cpu}} 核 / {{memory}} GiB 内存 / {{disk}} GiB 主目录 / {{docker}} GiB Docker",
++  "devices.rc.storageHint": "规格中的存储空间用于主目录，Docker 另有 {{docker}} GiB 存储。",
 +  "devices.rc.idle": "暂停会中断电脑上的进程，磁盘数据会保留。请先保存工作。",
 +  "devices.rc.loading": "正在检查设备活动…",
 +  "devices.rc.hostedHint": "云电脑由本实例的 RC 集群提供，规格和数量由管理员设置。",
 +  "devices.rc.hosted": "自托管云主机",
 +  "devices.rc.localLimit": "已达到管理员设置的云电脑数量上限。请先释放设备或联系管理员。",
 +  "devices.rc.manage": "管理云电脑",
++  "devices.rc.manageNamed": "管理云电脑「{{name}}」",
 +  "devices.rc.name": "云电脑名称",
 +  "devices.rc.new": "创建个人云电脑",
 +  "devices.rc.pending": "等待 RC 释放资源，请稍后检查。",
@@ -1725,10 +1727,10 @@ index 15c2b32198..4c69471165 100644
 
    await notifyRename(ctx.db, agentId, written.previous, updateData);
 diff --git a/packages/locales/src/default/setting.ts b/packages/locales/src/default/setting.ts
-index 2ccbd6e837..d4d84cac37 100644
+index 2ccbd6e837..c993f6ee92 100644
 --- a/packages/locales/src/default/setting.ts
 +++ b/packages/locales/src/default/setting.ts
-@@ -20,6 +20,40 @@ export default {
+@@ -20,6 +20,41 @@ export default {
    'connectorMarket.section.showAll': 'Show all',
    'connectorMarket.section.showLess': 'Show less',
    'connectorMarket.source': 'Source',
@@ -1747,13 +1749,14 @@ index 2ccbd6e837..d4d84cac37 100644
 +  'devices.rc.destroy': 'Destroy permanently',
 +  'devices.rc.destroyWarning': 'Permanently delete this computer, its home directory and Docker data. Enter the full device ID below to confirm.',
 +  'devices.rc.failed': 'Operation incomplete. Refresh device status and try again.',
-+  'devices.rc.hardware': '{{cpu}} cores / {{memory}} GiB RAM / {{disk}} GiB home / {{docker}} GiB Docker',
++  'devices.rc.storageHint': 'Storage shown is for the home directory. Docker has a separate {{docker}} GiB volume.',
 +  'devices.rc.idle': 'Suspending stops processes on this computer and keeps its disks. Save your work first.',
 +  'devices.rc.loading': 'Checking device activity…',
 +  'devices.rc.hostedHint': 'This instance provides these computers through RC. Your administrator sets the profiles and limits.',
 +  'devices.rc.hosted': 'Self-hosted cloud machine',
 +  'devices.rc.localLimit': 'You have reached the computer limit set by your administrator. Release a computer or contact your administrator.',
 +  'devices.rc.manage': 'Manage computer',
++  'devices.rc.manageNamed': 'Manage {{name}}',
 +  'devices.rc.name': 'Computer name',
 +  'devices.rc.new': 'Create a personal cloud computer',
 +  'devices.rc.pending': 'Waiting for RC to release resources. Check again shortly.',
@@ -1869,10 +1872,10 @@ index 7e2172e02f..c258567dbb 100644
  export default ManagedDeviceResizeAction;
 diff --git a/src/business/client/features/RcComputer.tsx b/src/business/client/features/RcComputer.tsx
 new file mode 100644
-index 0000000000..d285345469
+index 0000000000..d59e056614
 --- /dev/null
 +++ b/src/business/client/features/RcComputer.tsx
-@@ -0,0 +1,328 @@
+@@ -0,0 +1,335 @@
 +'use client';
 +import { t as translate } from 'i18next';
 +import { useTranslation } from 'react-i18next';
@@ -1883,6 +1886,7 @@ index 0000000000..d285345469
 +import { useState } from 'react';
 +import useSWR, { mutate } from 'swr';
 +
++import { formatManagedDeviceSpec } from '@/features/DeviceManager/managedDeviceSpec';
 +import { createWorkspaceLambdaClient } from '@/libs/trpc/client';
 +import { useUserStore } from '@/store/user';
 +import { userProfileSelectors } from '@/store/user/selectors';
@@ -1937,15 +1941,17 @@ index 0000000000..d285345469
 +  const choices = Object.entries(options.profiles)
 +    .filter(([, spec]) => !device || spec.storageGiB === device.managedSpec?.storageGiB)
 +    .map(([value, spec]) => ({
-+      label:
-+        value +
-+        ' · ' +
-+        t('devices.rc.hardware', {
-+          cpu: spec.cpuCores,
-+          memory: spec.memoryGiB,
-+          disk: spec.storageGiB,
-+          docker: options.dockerGiB,
-+        }),
++      label: (
++        <Flexbox horizontal align="center" gap={12} justify="space-between">
++          <span>{value}</span>
++          <span>
++            {formatManagedDeviceSpec(spec, {
++              formatCores: (count) => t('devices.spec.cores', { count }),
++              formatGiB: (count) => t('devices.spec.gib', { count }),
++            })}
++          </span>
++        </Flexbox>
++      ),
 +      value,
 +    }));
 +
@@ -2108,14 +2114,17 @@ index 0000000000..d285345469
 +        />
 +      )}
 +      {(!device || suspended) && (
-+        <Select
-+          aria-label={t('devices.rc.resources')}
-+          options={choices}
-+          placeholder={t('devices.rc.profile')}
-+          style={{ width: '100%' }}
-+          value={profile}
-+          onChange={(next) => setProfile(next as string)}
-+        />
++        <Flexbox gap={4}>
++          <Select
++            aria-label={t('devices.rc.resources')}
++            options={choices}
++            placeholder={t('devices.rc.profile')}
++            style={{ width: '100%' }}
++            value={profile}
++            onChange={(next) => setProfile(next as string)}
++          />
++          <small>{t('devices.rc.storageHint', { docker: options.dockerGiB })}</small>
++        </Flexbox>
 +      )}
 +      {error && <div role="alert">{error}</div>}
 +      {!device ? (
@@ -2194,9 +2203,10 @@ index 0000000000..d285345469
 +    footer: null,
 +    maskClosable: false,
 +    title: props.device
-+      ? translate('devices.rc.manage', { ns: 'setting' }) +
-+        ' · ' +
-+        (props.device.friendlyName || props.device.deviceId)
++      ? translate('devices.rc.manageNamed', {
++          name: props.device.friendlyName || props.device.deviceId,
++          ns: 'setting',
++        })
 +      : translate('devices.rc.new', { ns: 'setting' }),
 +    width: 'min(90vw, 540px)',
 +  });
