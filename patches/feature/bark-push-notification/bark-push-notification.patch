@@ -1,8 +1,9 @@
 diff --git a/.env.example b/.env.example
-index 8a98e8b757..2cbe7e390d 100644
+index 23a7962e..3bcfdc16 100644
 --- a/.env.example
 +++ b/.env.example
-@@ -551,0 +552,12 @@ OPENAI_API_KEY=sk-xxxxxxxxx
+@@ -651,0 +652,12 @@ OPENAI_API_KEY=sk-xxxxxxxxx
++
 +# #######################################
 +# ####### Push Notifications (Bark) #####
 +# #######################################
@@ -14,25 +15,220 @@ index 8a98e8b757..2cbe7e390d 100644
 +# BARK_SERVER_URL=https://api.day.app
 +# Optional account restriction, recommended for multi-user instances.
 +# BARK_USER_ID=
+diff --git a/apps/server/src/routeHandlers/webapi/agent/avatar/[id]/renderAgentAvatarPng.ts b/apps/server/src/routeHandlers/webapi/agent/avatar/[id]/renderAgentAvatarPng.ts
+new file mode 100644
+index 00000000..64ac2459
+--- /dev/null
++++ b/apps/server/src/routeHandlers/webapi/agent/avatar/[id]/renderAgentAvatarPng.ts
+@@ -0,0 +1,138 @@
++import { getAppConfig } from '@/envs/app';
 +
++/** Notification icons are small; APNs caps what it will download anyway. */
++const SIZE = 128;
++
++/** A push must not wait on a slow avatar host. */
++const FETCH_TIMEOUT_MS = 5_000;
++
++/**
++ * The UI shrinks an emoji that sits on a coloured tile, so the tile reads as a
++ * frame around it rather than being covered by the glyph
++ * (`calculateEmojiSize` in `@lobehub/ui`).
++ */
++const EMOJI_SCALE_WITH_BACKGROUND = 0.85;
++
++const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
++const CACHE_MAX_ENTRIES = 256;
++
++/** Per-process cache: one container keeps a hot set; a restart just refills. */
++const cache = new Map<string, { expiresAt: number; png: Buffer }>();
++
++const isHttpUrl = (value: string): boolean => {
++  try {
++    const { protocol } = new URL(value);
++
++    return protocol === 'http:' || protocol === 'https:';
++  } catch {
++    return false;
++  }
++};
++
++/**
++ * Where an emoji avatar lives: `@lobehub/ui` renders one as a Fluent Emoji
++ * image off this CDN, never as a font glyph. The asset is named after the
++ * emoji's code points, joiners and modifiers included.
++ */
++const fluentEmojiUrl = (emoji: string): string => {
++  const codePoints = [...emoji].map((char) => char.codePointAt(0)?.toString(16)).join('-');
++
++  return `https://registry.npmmirror.com/@lobehub/fluent-emoji-3d/latest/files/assets/${codePoints}.webp`;
++};
++
++/** Selectors hand these down as "no colour chosen"; see `@/components/Avatar/fallback`. */
++const BLANK_BACKGROUNDS = new Set(['transparent', 'rgba(0,0,0,0)', 'none']);
++
++const usableBackground = (background?: string | null): string | undefined => {
++  const value = background?.trim();
++  if (!value) return undefined;
++
++  return BLANK_BACKGROUNDS.has(value.replaceAll(' ', '').toLowerCase()) ? undefined : value;
++};
++
++/** Fetch an image and flatten it into a png, which is what iOS can decode. */
++const transcode = async (url: string, size: number = SIZE): Promise<Buffer> => {
++  const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
++  if (!response.ok) throw new Error(`avatar fetch failed: ${response.status}`);
++
++  const { default: sharp } = await import('sharp');
++
++  return sharp(Buffer.from(await response.arrayBuffer()))
++    .resize(size, size, { fit: 'cover' })
++    .png()
++    .toBuffer();
++};
++
++/**
++ * An emoji avatar as a png, on the agent's own tile colour when it has one.
++ *
++ * The emoji is fetched from the Fluent Emoji set rather than rasterised out of
++ * a font: the production image is built `FROM scratch` and carries no fonts at
++ * all, so a `<text>` glyph renders as nothing and only the tile is left.
++ */
++const renderEmoji = async (emoji: string, background?: string): Promise<Buffer> => {
++  const { default: sharp } = await import('sharp');
++
++  const glyph = await transcode(
++    fluentEmojiUrl(emoji),
++    background ? Math.round(SIZE * EMOJI_SCALE_WITH_BACKGROUND) : SIZE,
++  );
++
++  // No colour chosen means no tile, the same way the inbox shows one.
++  if (!background) return glyph;
++
++  return sharp({ create: { background, channels: 4, height: SIZE, width: SIZE } })
++    .composite([{ gravity: 'centre', input: glyph }])
++    .png()
++    .toBuffer();
++};
++
++/** The default mark, served from this deployment's own public origin. */
++const defaultAvatar = async (): Promise<Buffer> => {
++  const origin = getAppConfig().APP_URL?.trim().replaceAll(/\/+$/g, '');
++  if (!origin) throw new Error('APP_URL is unset, no default avatar to serve');
++
++  return transcode(`${origin}/avatars/agent-default.png`);
++};
++
++/**
++ * A png for one agent's avatar, whatever shape the stored value has.
++ *
++ * iOS notification icons have to be an image APNs can both fetch and decode:
++ * webp arrives fine in a browser but not on a lock screen, and an emoji only
++ * exists as a webp off the emoji CDN. Both are converted here; a stored
++ * png/jpeg is left to the caller to send directly.
++ */
++export const renderAgentAvatarPng = async (
++  agentId: string,
++  avatar?: string | null,
++  backgroundColor?: string | null,
++): Promise<Buffer> => {
++  const background = usableBackground(backgroundColor);
++
++  // The tile colour is baked into the image, so it belongs in the key.
++  const key = `${agentId}::${background ?? ''}`;
++
++  const cached = cache.get(key);
++  if (cached && cached.expiresAt > Date.now()) return cached.png;
++  if (cached) cache.delete(key);
++
++  const value = avatar?.trim();
++
++  let png: Buffer;
++  try {
++    if (value && isHttpUrl(value)) png = await transcode(value);
++    else if (value) png = await renderEmoji(value, background);
++    else png = await defaultAvatar();
++  } catch {
++    png = await defaultAvatar();
++  }
++
++  if (cache.size >= CACHE_MAX_ENTRIES) {
++    const oldest = cache.keys().next().value;
++    if (oldest) cache.delete(oldest);
++  }
++  cache.set(key, { expiresAt: Date.now() + CACHE_TTL_MS, png });
++
++  return png;
++};
+diff --git a/apps/server/src/routeHandlers/webapi/agent/avatar/[id]/route.ts b/apps/server/src/routeHandlers/webapi/agent/avatar/[id]/route.ts
+new file mode 100644
+index 00000000..eca81ba6
+--- /dev/null
++++ b/apps/server/src/routeHandlers/webapi/agent/avatar/[id]/route.ts
+@@ -0,0 +1,46 @@
++import { eq } from 'drizzle-orm';
++
++import { agents } from '@/database/schemas';
++import { serverDB } from '@/database/server';
++
++import { renderAgentAvatarPng } from './renderAgentAvatarPng';
++
++type Params = Promise<{ id: string }>;
++
++/**
++ * One agent's avatar as a png.
++ *
++ * Bark hands `icon` to iOS, which fetches and decodes it itself — a webp the
++ * browser shows happily is invisible on a lock screen, and an emoji only exists
++ * as one off the emoji CDN. This flattens both into a png, on the agent's own
++ * tile colour where it has one, so the push carries the agent's own mark
++ * instead of Bark's. Unauthenticated like the user-avatar route: it exposes an
++ * avatar, which the inbox already shows to anyone who can see the agent.
++ */
++export const GET = async (_req: Request, segmentData: { params: Params }) => {
++  try {
++    const { id } = await segmentData.params;
++
++    const rows = await serverDB
++      .select({ avatar: agents.avatar, backgroundColor: agents.backgroundColor })
++      .from(agents)
++      .where(eq(agents.id, id))
++      .limit(1);
++
++    if (!rows[0]) return new Response('Avatar not found', { status: 404 });
++
++    const png = await renderAgentAvatarPng(id, rows[0].avatar, rows[0].backgroundColor);
++
++    return new Response(new Uint8Array(png), {
++      headers: {
++        'Cache-Control': 'public, max-age=86400',
++        'Content-Type': 'image/png',
++      },
++      status: 200,
++    });
++  } catch (error) {
++    console.error('Error rendering agent avatar:', error);
++
++    return new Response('Internal server error', { status: 500 });
++  }
++};
 diff --git a/apps/server/src/services/agentRuntime/CompletionLifecycle/index.ts b/apps/server/src/services/agentRuntime/CompletionLifecycle/index.ts
-index e250a03e02..8628bd06e7 100644
+index c3a1d40a..a631bb06 100644
 --- a/apps/server/src/services/agentRuntime/CompletionLifecycle/index.ts
 +++ b/apps/server/src/services/agentRuntime/CompletionLifecycle/index.ts
-@@ -37 +37 @@ import { type CompletionTransition, persistCompletion, settleRunThread } from '.
+@@ -44 +44 @@ import {
 -import { recallUserOnCompletion } from './recall';
 +import { recallUserOnCompletion, recallUserOnFailure } from './recall';
-@@ -559,2 +559 @@ export class CompletionLifecycle {
+@@ -620,2 +620 @@ export class CompletionLifecycle {
 -      if (
 -        isSuccessLikeCompletionReason(reason) &&
 +      const isUserFacingRun =
-@@ -563,5 +562,13 @@ export class CompletionLifecycle {
--        !isAgentShareRun(state)
+@@ -624,5 +623,13 @@ export class CompletionLifecycle {
+-        !isVisitorRun(state)
 -      ) {
 -        void this.recallUserOnCompletion(operationId, event, runOrigin).catch((error) =>
 -          log('[%s] Completion notification failed (non-fatal): %O', operationId, error),
 -        );
-+        !isAgentShareRun(state);
++        !isVisitorRun(state);
 +
 +      if (isUserFacingRun) {
 +        if (isSuccessLikeCompletionReason(reason))
@@ -46,7 +242,7 @@ index e250a03e02..8628bd06e7 100644
 +            log('[%s] Failure notification failed (non-fatal): %O', operationId, error),
 +          );
 diff --git a/apps/server/src/services/agentRuntime/CompletionLifecycle/recall.ts b/apps/server/src/services/agentRuntime/CompletionLifecycle/recall.ts
-index cafce18875..1691ca9947 100644
+index cafce188..1691ca99 100644
 --- a/apps/server/src/services/agentRuntime/CompletionLifecycle/recall.ts
 +++ b/apps/server/src/services/agentRuntime/CompletionLifecycle/recall.ts
 @@ -4 +4 @@
@@ -97,7 +293,7 @@ index cafce18875..1691ca9947 100644
 +}
 diff --git a/apps/server/src/services/notification/__tests__/bark.test.ts b/apps/server/src/services/notification/__tests__/bark.test.ts
 new file mode 100644
-index 0000000000..33e8c4be99
+index 00000000..33e8c4be
 --- /dev/null
 +++ b/apps/server/src/services/notification/__tests__/bark.test.ts
 @@ -0,0 +1,257 @@
@@ -360,7 +556,7 @@ index 0000000000..33e8c4be99
 +});
 diff --git a/apps/server/src/services/notification/__tests__/categories.test.ts b/apps/server/src/services/notification/__tests__/categories.test.ts
 new file mode 100644
-index 0000000000..240db0ace9
+index 00000000..240db0ac
 --- /dev/null
 +++ b/apps/server/src/services/notification/__tests__/categories.test.ts
 @@ -0,0 +1,45 @@
@@ -411,7 +607,7 @@ index 0000000000..240db0ace9
 +});
 diff --git a/apps/server/src/services/notification/__tests__/config.test.ts b/apps/server/src/services/notification/__tests__/config.test.ts
 new file mode 100644
-index 0000000000..ea201ce7d3
+index 00000000..ea201ce7
 --- /dev/null
 +++ b/apps/server/src/services/notification/__tests__/config.test.ts
 @@ -0,0 +1,35 @@
@@ -452,7 +648,7 @@ index 0000000000..ea201ce7d3
 +});
 diff --git a/apps/server/src/services/notification/__tests__/format.test.ts b/apps/server/src/services/notification/__tests__/format.test.ts
 new file mode 100644
-index 0000000000..3c4951c10f
+index 00000000..3c4951c1
 --- /dev/null
 +++ b/apps/server/src/services/notification/__tests__/format.test.ts
 @@ -0,0 +1,112 @@
@@ -570,7 +766,7 @@ index 0000000000..3c4951c10f
 +});
 diff --git a/apps/server/src/services/notification/__tests__/notifyUser.test.ts b/apps/server/src/services/notification/__tests__/notifyUser.test.ts
 new file mode 100644
-index 0000000000..39d3f7cf95
+index 00000000..39d3f7cf
 --- /dev/null
 +++ b/apps/server/src/services/notification/__tests__/notifyUser.test.ts
 @@ -0,0 +1,500 @@
@@ -1076,7 +1272,7 @@ index 0000000000..39d3f7cf95
 +});
 diff --git a/apps/server/src/services/notification/__tests__/settings.test.ts b/apps/server/src/services/notification/__tests__/settings.test.ts
 new file mode 100644
-index 0000000000..9b2253ad12
+index 00000000..9b2253ad
 --- /dev/null
 +++ b/apps/server/src/services/notification/__tests__/settings.test.ts
 @@ -0,0 +1,100 @@
@@ -1182,7 +1378,7 @@ index 0000000000..9b2253ad12
 +});
 diff --git a/apps/server/src/services/notification/__tests__/slots.test.ts b/apps/server/src/services/notification/__tests__/slots.test.ts
 new file mode 100644
-index 0000000000..35cea9a6e7
+index 00000000..35cea9a6
 --- /dev/null
 +++ b/apps/server/src/services/notification/__tests__/slots.test.ts
 @@ -0,0 +1,312 @@
@@ -1499,16 +1695,16 @@ index 0000000000..35cea9a6e7
 +  });
 +});
 diff --git a/packages/business-server/package.json b/packages/business-server/package.json
-index 20d659af0b..5877272c48 100644
+index cd62ecc0..8011f0af 100644
 --- a/packages/business-server/package.json
 +++ b/packages/business-server/package.json
-@@ -14 +14,3 @@
+@@ -15 +15,3 @@
 -    "@lobechat/types": "workspace:*"
 +    "@lobechat/types": "workspace:*",
 +    "@lobechat/utils": "workspace:*",
 +    "debug": "^4.4.3"
 diff --git a/packages/business-server/src/agent-run/agentInterventionReview.ts b/packages/business-server/src/agent-run/agentInterventionReview.ts
-index 9ae9850dfa..6d0211076a 100644
+index ef63abce..0c66851e 100644
 --- a/packages/business-server/src/agent-run/agentInterventionReview.ts
 +++ b/packages/business-server/src/agent-run/agentInterventionReview.ts
 @@ -2,0 +3,5 @@ import type { MessageMapScope } from '@lobechat/types';
@@ -1517,7 +1713,7 @@ index 9ae9850dfa..6d0211076a 100644
 +import { renderCopy } from '../notification/copy';
 +import { buildConversationPath, previewText } from '../notification/format';
 +
-@@ -628 +633,6 @@ export async function acknowledgeAgentInterventionProducerResolution(
+@@ -577 +582,6 @@ export async function acknowledgeAgentInterventionProducerResolution(
 - * OSS deliberately has no durable store and therefore keeps the no-op default.
 + *
 + * OSS has no Live Activity to drive, so this slot only recalls the user: one
@@ -1525,7 +1721,7 @@ index 9ae9850dfa..6d0211076a 100644
 + * the durable boundary here, so — matching the contract above — a failure to
 + * persist it is re-thrown for the parked lifecycle to retry, while a push
 + * failure after persistence is swallowed.
-@@ -631,2 +641,31 @@ export async function notifyAgentInterventionRequired(
+@@ -580,2 +590,31 @@ export async function notifyAgentInterventionRequired(
 -  _params: NotifyAgentInterventionRequiredParams,
 -): Promise<void> {}
 +  params: NotifyAgentInterventionRequiredParams,
@@ -1560,7 +1756,7 @@ index 9ae9850dfa..6d0211076a 100644
 +  );
 +}
 diff --git a/packages/business-server/src/agent-run/notifyAgentRunCompleted.ts b/packages/business-server/src/agent-run/notifyAgentRunCompleted.ts
-index ef570beac5..5c0cb69c35 100644
+index ef570bea..5c0cb69c 100644
 --- a/packages/business-server/src/agent-run/notifyAgentRunCompleted.ts
 +++ b/packages/business-server/src/agent-run/notifyAgentRunCompleted.ts
 @@ -0,0 +1,5 @@
@@ -1617,7 +1813,7 @@ index ef570beac5..5c0cb69c35 100644
 +}
 diff --git a/packages/business-server/src/agent-run/notifyAgentRunFailed.ts b/packages/business-server/src/agent-run/notifyAgentRunFailed.ts
 new file mode 100644
-index 0000000000..f557dbbddc
+index 00000000..f557dbbd
 --- /dev/null
 +++ b/packages/business-server/src/agent-run/notifyAgentRunFailed.ts
 @@ -0,0 +1,84 @@
@@ -1706,7 +1902,7 @@ index 0000000000..f557dbbddc
 +  });
 +}
 diff --git a/packages/business-server/src/image-generation/notifyImageCompleted.ts b/packages/business-server/src/image-generation/notifyImageCompleted.ts
-index 9ce4cc2b45..48668f95f1 100644
+index 9ce4cc2b..48668f95 100644
 --- a/packages/business-server/src/image-generation/notifyImageCompleted.ts
 +++ b/packages/business-server/src/image-generation/notifyImageCompleted.ts
 @@ -0,0 +1,5 @@
@@ -1739,7 +1935,7 @@ index 9ce4cc2b45..48668f95f1 100644
 +}
 diff --git a/packages/business-server/src/notification/agentMeta.ts b/packages/business-server/src/notification/agentMeta.ts
 new file mode 100644
-index 0000000000..d90e78cf5c
+index 00000000..d90e78cf
 --- /dev/null
 +++ b/packages/business-server/src/notification/agentMeta.ts
 @@ -0,0 +1,89 @@
@@ -1834,7 +2030,7 @@ index 0000000000..d90e78cf5c
 +};
 diff --git a/packages/business-server/src/notification/bark.ts b/packages/business-server/src/notification/bark.ts
 new file mode 100644
-index 0000000000..91b99294a0
+index 00000000..91b99294
 --- /dev/null
 +++ b/packages/business-server/src/notification/bark.ts
 @@ -0,0 +1,144 @@
@@ -1984,7 +2180,7 @@ index 0000000000..91b99294a0
 +};
 diff --git a/packages/business-server/src/notification/categories.ts b/packages/business-server/src/notification/categories.ts
 new file mode 100644
-index 0000000000..64686e2a42
+index 00000000..64686e2a
 --- /dev/null
 +++ b/packages/business-server/src/notification/categories.ts
 @@ -0,0 +1,30 @@
@@ -2020,7 +2216,7 @@ index 0000000000..64686e2a42
 +} as const;
 diff --git a/packages/business-server/src/notification/config.ts b/packages/business-server/src/notification/config.ts
 new file mode 100644
-index 0000000000..ff88ded200
+index 00000000..ff88ded2
 --- /dev/null
 +++ b/packages/business-server/src/notification/config.ts
 @@ -0,0 +1,28 @@
@@ -2054,7 +2250,7 @@ index 0000000000..ff88ded200
 +};
 diff --git a/packages/business-server/src/notification/copy.ts b/packages/business-server/src/notification/copy.ts
 new file mode 100644
-index 0000000000..14cccfcbfc
+index 00000000..14cccfcb
 --- /dev/null
 +++ b/packages/business-server/src/notification/copy.ts
 @@ -0,0 +1,20 @@
@@ -2080,7 +2276,7 @@ index 0000000000..14cccfcbfc
 +  });
 diff --git a/packages/business-server/src/notification/format.ts b/packages/business-server/src/notification/format.ts
 new file mode 100644
-index 0000000000..7316390d5b
+index 00000000..7316390d
 --- /dev/null
 +++ b/packages/business-server/src/notification/format.ts
 @@ -0,0 +1,95 @@
@@ -2181,7 +2377,7 @@ index 0000000000..7316390d5b
 +};
 diff --git a/packages/business-server/src/notification/index.ts b/packages/business-server/src/notification/index.ts
 new file mode 100644
-index 0000000000..16cda61508
+index 00000000..16cda615
 --- /dev/null
 +++ b/packages/business-server/src/notification/index.ts
 @@ -0,0 +1,146 @@
@@ -2333,7 +2529,7 @@ index 0000000000..16cda61508
 +};
 diff --git a/packages/business-server/src/notification/levels.ts b/packages/business-server/src/notification/levels.ts
 new file mode 100644
-index 0000000000..22ded83615
+index 00000000..22ded836
 --- /dev/null
 +++ b/packages/business-server/src/notification/levels.ts
 @@ -0,0 +1,65 @@
@@ -2404,7 +2600,7 @@ index 0000000000..22ded83615
 +  PRESENTATION[`${category}/${type}`] ?? DEFAULT_PRESENTATION;
 diff --git a/packages/business-server/src/notification/settings.ts b/packages/business-server/src/notification/settings.ts
 new file mode 100644
-index 0000000000..5a439718f1
+index 00000000..5a439718
 --- /dev/null
 +++ b/packages/business-server/src/notification/settings.ts
 @@ -0,0 +1,50 @@
@@ -2459,7 +2655,7 @@ index 0000000000..5a439718f1
 +  return push?.items?.[params.category]?.[params.type] !== false;
 +};
 diff --git a/packages/business-server/src/task/notifyScheduledTaskResult.ts b/packages/business-server/src/task/notifyScheduledTaskResult.ts
-index 2ff1aa017d..342e2e99f4 100644
+index 585c2d66..fbb35471 100644
 --- a/packages/business-server/src/task/notifyScheduledTaskResult.ts
 +++ b/packages/business-server/src/task/notifyScheduledTaskResult.ts
 @@ -0,0 +1,5 @@
@@ -2468,7 +2664,7 @@ index 2ff1aa017d..342e2e99f4 100644
 +import { renderCopy } from '../notification/copy';
 +import { buildConversationPath, previewText } from '../notification/format';
 +
-@@ -35,0 +41,13 @@ export interface NotifyScheduledTaskFailedParams {
+@@ -40,0 +46,13 @@ export interface NotifyScheduledTaskFailedParams {
 +/** Task names are free text — cap them before they land in a push payload. */
 +const jobName = (params: { taskIdentifier: string; taskName?: string }) =>
 +  previewText(params.taskName, params.taskIdentifier, 80);
@@ -2482,7 +2678,7 @@ index 2ff1aa017d..342e2e99f4 100644
 + * which `CompletionLifecycle` does not recall, so an operation never reaches
 + * both slots.
 + */
-@@ -37,2 +55,15 @@ export async function notifyScheduledTaskCompleted(
+@@ -42,2 +60,15 @@ export async function notifyScheduledTaskCompleted(
 -  _params: NotifyScheduledTaskCompletedParams,
 -): Promise<void> {}
 +  params: NotifyScheduledTaskCompletedParams,
@@ -2500,13 +2696,13 @@ index 2ff1aa017d..342e2e99f4 100644
 +    workspaceId: params.workspaceId,
 +  });
 +}
-@@ -39,0 +71,5 @@ export async function notifyScheduledTaskCompleted(
+@@ -44,0 +76,5 @@ export async function notifyScheduledTaskCompleted(
 +/**
 + * A scheduled tick failed. `taskLifecycle` fires this for heartbeat ticks too,
 + * but only once the failure fuse trips and pauses the task — an ordinary
 + * heartbeat failure is expected to be transient and stays silent.
 + */
-@@ -41,2 +77,27 @@ export async function notifyScheduledTaskFailed(
+@@ -46,2 +82,27 @@ export async function notifyScheduledTaskFailed(
 -  _params: NotifyScheduledTaskFailedParams,
 -): Promise<void> {}
 +  params: NotifyScheduledTaskFailedParams,
@@ -2537,7 +2733,7 @@ index 2ff1aa017d..342e2e99f4 100644
 +  });
 +}
 diff --git a/packages/business-server/src/video-generation/notifyVideoCompleted.ts b/packages/business-server/src/video-generation/notifyVideoCompleted.ts
-index 55decfd1fc..1332fb5457 100644
+index 55decfd1..1332fb54 100644
 --- a/packages/business-server/src/video-generation/notifyVideoCompleted.ts
 +++ b/packages/business-server/src/video-generation/notifyVideoCompleted.ts
 @@ -0,0 +1,5 @@
@@ -2570,7 +2766,7 @@ index 55decfd1fc..1332fb5457 100644
 +}
 diff --git a/packages/env/src/notification.ts b/packages/env/src/notification.ts
 new file mode 100644
-index 0000000000..9ab7ec0c5e
+index 00000000..9ab7ec0c
 --- /dev/null
 +++ b/packages/env/src/notification.ts
 @@ -0,0 +1,49 @@
@@ -2624,205 +2820,9 @@ index 0000000000..9ab7ec0c5e
 +  });
 +};
 diff --git a/packages/locales/src/default/notification.ts b/packages/locales/src/default/notification.ts
-index 10de494b46..feb88da96d 100644
+index 08080b83..d237b29c 100644
 --- a/packages/locales/src/default/notification.ts
 +++ b/packages/locales/src/default/notification.ts
-@@ -18,0 +19,2 @@ export default {
+@@ -27,0 +28,2 @@ export default {
 +  'agent_run_failed': 'The run failed: {{error}}',
 +  'agent_run_failed_title': 'Agent run failed',
-diff --git a/src/app/(backend)/webapi/agent/avatar/[id]/renderAgentAvatarPng.ts b/src/app/(backend)/webapi/agent/avatar/[id]/renderAgentAvatarPng.ts
-new file mode 100644
-index 0000000000..64ac24599a
---- /dev/null
-+++ b/src/app/(backend)/webapi/agent/avatar/[id]/renderAgentAvatarPng.ts
-@@ -0,0 +1,138 @@
-+import { getAppConfig } from '@/envs/app';
-+
-+/** Notification icons are small; APNs caps what it will download anyway. */
-+const SIZE = 128;
-+
-+/** A push must not wait on a slow avatar host. */
-+const FETCH_TIMEOUT_MS = 5_000;
-+
-+/**
-+ * The UI shrinks an emoji that sits on a coloured tile, so the tile reads as a
-+ * frame around it rather than being covered by the glyph
-+ * (`calculateEmojiSize` in `@lobehub/ui`).
-+ */
-+const EMOJI_SCALE_WITH_BACKGROUND = 0.85;
-+
-+const CACHE_TTL_MS = 6 * 60 * 60 * 1000;
-+const CACHE_MAX_ENTRIES = 256;
-+
-+/** Per-process cache: one container keeps a hot set; a restart just refills. */
-+const cache = new Map<string, { expiresAt: number; png: Buffer }>();
-+
-+const isHttpUrl = (value: string): boolean => {
-+  try {
-+    const { protocol } = new URL(value);
-+
-+    return protocol === 'http:' || protocol === 'https:';
-+  } catch {
-+    return false;
-+  }
-+};
-+
-+/**
-+ * Where an emoji avatar lives: `@lobehub/ui` renders one as a Fluent Emoji
-+ * image off this CDN, never as a font glyph. The asset is named after the
-+ * emoji's code points, joiners and modifiers included.
-+ */
-+const fluentEmojiUrl = (emoji: string): string => {
-+  const codePoints = [...emoji].map((char) => char.codePointAt(0)?.toString(16)).join('-');
-+
-+  return `https://registry.npmmirror.com/@lobehub/fluent-emoji-3d/latest/files/assets/${codePoints}.webp`;
-+};
-+
-+/** Selectors hand these down as "no colour chosen"; see `@/components/Avatar/fallback`. */
-+const BLANK_BACKGROUNDS = new Set(['transparent', 'rgba(0,0,0,0)', 'none']);
-+
-+const usableBackground = (background?: string | null): string | undefined => {
-+  const value = background?.trim();
-+  if (!value) return undefined;
-+
-+  return BLANK_BACKGROUNDS.has(value.replaceAll(' ', '').toLowerCase()) ? undefined : value;
-+};
-+
-+/** Fetch an image and flatten it into a png, which is what iOS can decode. */
-+const transcode = async (url: string, size: number = SIZE): Promise<Buffer> => {
-+  const response = await fetch(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
-+  if (!response.ok) throw new Error(`avatar fetch failed: ${response.status}`);
-+
-+  const { default: sharp } = await import('sharp');
-+
-+  return sharp(Buffer.from(await response.arrayBuffer()))
-+    .resize(size, size, { fit: 'cover' })
-+    .png()
-+    .toBuffer();
-+};
-+
-+/**
-+ * An emoji avatar as a png, on the agent's own tile colour when it has one.
-+ *
-+ * The emoji is fetched from the Fluent Emoji set rather than rasterised out of
-+ * a font: the production image is built `FROM scratch` and carries no fonts at
-+ * all, so a `<text>` glyph renders as nothing and only the tile is left.
-+ */
-+const renderEmoji = async (emoji: string, background?: string): Promise<Buffer> => {
-+  const { default: sharp } = await import('sharp');
-+
-+  const glyph = await transcode(
-+    fluentEmojiUrl(emoji),
-+    background ? Math.round(SIZE * EMOJI_SCALE_WITH_BACKGROUND) : SIZE,
-+  );
-+
-+  // No colour chosen means no tile, the same way the inbox shows one.
-+  if (!background) return glyph;
-+
-+  return sharp({ create: { background, channels: 4, height: SIZE, width: SIZE } })
-+    .composite([{ gravity: 'centre', input: glyph }])
-+    .png()
-+    .toBuffer();
-+};
-+
-+/** The default mark, served from this deployment's own public origin. */
-+const defaultAvatar = async (): Promise<Buffer> => {
-+  const origin = getAppConfig().APP_URL?.trim().replaceAll(/\/+$/g, '');
-+  if (!origin) throw new Error('APP_URL is unset, no default avatar to serve');
-+
-+  return transcode(`${origin}/avatars/agent-default.png`);
-+};
-+
-+/**
-+ * A png for one agent's avatar, whatever shape the stored value has.
-+ *
-+ * iOS notification icons have to be an image APNs can both fetch and decode:
-+ * webp arrives fine in a browser but not on a lock screen, and an emoji only
-+ * exists as a webp off the emoji CDN. Both are converted here; a stored
-+ * png/jpeg is left to the caller to send directly.
-+ */
-+export const renderAgentAvatarPng = async (
-+  agentId: string,
-+  avatar?: string | null,
-+  backgroundColor?: string | null,
-+): Promise<Buffer> => {
-+  const background = usableBackground(backgroundColor);
-+
-+  // The tile colour is baked into the image, so it belongs in the key.
-+  const key = `${agentId}::${background ?? ''}`;
-+
-+  const cached = cache.get(key);
-+  if (cached && cached.expiresAt > Date.now()) return cached.png;
-+  if (cached) cache.delete(key);
-+
-+  const value = avatar?.trim();
-+
-+  let png: Buffer;
-+  try {
-+    if (value && isHttpUrl(value)) png = await transcode(value);
-+    else if (value) png = await renderEmoji(value, background);
-+    else png = await defaultAvatar();
-+  } catch {
-+    png = await defaultAvatar();
-+  }
-+
-+  if (cache.size >= CACHE_MAX_ENTRIES) {
-+    const oldest = cache.keys().next().value;
-+    if (oldest) cache.delete(oldest);
-+  }
-+  cache.set(key, { expiresAt: Date.now() + CACHE_TTL_MS, png });
-+
-+  return png;
-+};
-diff --git a/src/app/(backend)/webapi/agent/avatar/[id]/route.ts b/src/app/(backend)/webapi/agent/avatar/[id]/route.ts
-new file mode 100644
-index 0000000000..eca81ba66c
---- /dev/null
-+++ b/src/app/(backend)/webapi/agent/avatar/[id]/route.ts
-@@ -0,0 +1,46 @@
-+import { eq } from 'drizzle-orm';
-+
-+import { agents } from '@/database/schemas';
-+import { serverDB } from '@/database/server';
-+
-+import { renderAgentAvatarPng } from './renderAgentAvatarPng';
-+
-+type Params = Promise<{ id: string }>;
-+
-+/**
-+ * One agent's avatar as a png.
-+ *
-+ * Bark hands `icon` to iOS, which fetches and decodes it itself — a webp the
-+ * browser shows happily is invisible on a lock screen, and an emoji only exists
-+ * as one off the emoji CDN. This flattens both into a png, on the agent's own
-+ * tile colour where it has one, so the push carries the agent's own mark
-+ * instead of Bark's. Unauthenticated like the user-avatar route: it exposes an
-+ * avatar, which the inbox already shows to anyone who can see the agent.
-+ */
-+export const GET = async (_req: Request, segmentData: { params: Params }) => {
-+  try {
-+    const { id } = await segmentData.params;
-+
-+    const rows = await serverDB
-+      .select({ avatar: agents.avatar, backgroundColor: agents.backgroundColor })
-+      .from(agents)
-+      .where(eq(agents.id, id))
-+      .limit(1);
-+
-+    if (!rows[0]) return new Response('Avatar not found', { status: 404 });
-+
-+    const png = await renderAgentAvatarPng(id, rows[0].avatar, rows[0].backgroundColor);
-+
-+    return new Response(new Uint8Array(png), {
-+      headers: {
-+        'Cache-Control': 'public, max-age=86400',
-+        'Content-Type': 'image/png',
-+      },
-+      status: 200,
-+    });
-+  } catch (error) {
-+    console.error('Error rendering agent avatar:', error);
-+
-+    return new Response('Internal server error', { status: 500 });
-+  }
-+};

@@ -1,11 +1,7 @@
-diff --git a/src/libs/next/config/define-config.ts b/src/libs/next/config/define-config.ts
-index 6b0a6b4f8c..0000000000 100644
---- a/src/libs/next/config/define-config.ts
-+++ b/src/libs/next/config/define-config.ts
-@@ -27,3 +27,6 @@ export const DEFAULT_SERVER_EXTERNAL_PACKAGES = [
- export const DEFAULT_SERVER_EXTERNAL_PACKAGES = [
-   'pdfkit',
-+  '@napi-rs/canvas',
+diff --git a/apps/server/honoExternals.ts b/apps/server/honoExternals.ts
+index 91e315c7..66646ab6 100644
+--- a/apps/server/honoExternals.ts
++++ b/apps/server/honoExternals.ts
+@@ -4,0 +5,2 @@ export const honoNativeExternals = [
 +  '@napi-rs/canvas-linux-arm64-gnu',
 +  '@napi-rs/canvas-linux-x64-gnu',
-   '@lobehub/editor',
