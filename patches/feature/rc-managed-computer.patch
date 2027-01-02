@@ -1,0 +1,1359 @@
+diff --git a/apps/server/src/routers/lambda/device/rc.ts b/apps/server/src/routers/lambda/device/rc.ts
+new file mode 100644
+index 0000000000..f949ae5fc5
+--- /dev/null
++++ b/apps/server/src/routers/lambda/device/rc.ts
+@@ -0,0 +1,123 @@
++import { TRPCError } from '@trpc/server';
++import { and, eq, isNull } from 'drizzle-orm';
++import { z } from 'zod';
++
++import { DeviceDeletionRepository } from '@/database/repositories/deviceDeletion';
++import { devices, environmentInstances, environments } from '@/database/schemas';
++import { deviceGateway } from '@/server/services/deviceGateway';
++import { createComputer, personalClient, requireDevice } from '@/server/services/rc';
++import { idPattern } from '@/server/services/rc/workspace';
++
++import { deviceProcedure } from './procedures';
++
++const session = deviceProcedure.use(({ ctx, next }) => {
++  if (ctx.apiKeyScopes !== undefined || ctx.oidcAuth?.purpose !== undefined || ctx.workspaceId)
++    throw new TRPCError({ code: 'FORBIDDEN' });
++  return next();
++});
++
++const id = z.string().regex(idPattern);
++const profile = z.string().min(1).max(40);
++
++export const rcProcedures = {
++  rcProfiles: deviceProcedure.query(({ ctx }) => {
++    if (
++      !deviceGateway.isConfigured ||
++      ctx.apiKeyScopes !== undefined ||
++      ctx.oidcAuth?.purpose !== undefined
++    )
++      return null;
++    const client = personalClient(ctx);
++    if (!client) return null;
++    const { profiles, dockerGiB } = client.config;
++    return { profiles, dockerGiB };
++  }),
++  rcCreate: session
++    .input(z.object({ name: z.string().trim().min(1).max(80), profile }).strict())
++    .mutation(({ ctx, input }) => {
++      if (!deviceGateway.isConfigured) throw new TRPCError({ code: 'PRECONDITION_FAILED' });
++      return createComputer(ctx.serverDB, ctx, input);
++    }),
++  rcManage: session
++    .input(
++      z.discriminatedUnion('action', [
++        z.object({ action: z.literal('destroy'), deviceId: id, confirmation: id }).strict(),
++        z.object({ action: z.literal('suspend'), deviceId: id }).strict(),
++        z.object({ action: z.literal('resize'), deviceId: id, profile }).strict(),
++      ]),
++    )
++    .mutation(async ({ ctx, input }) => {
++      const { serverDB, userId } = ctx;
++      const { deviceId } = input;
++      const client = await requireDevice(serverDB, ctx, deviceId);
++      return serverDB.transaction(async (tx) => {
++        const [registration] = await tx
++          .select({ id: devices.id })
++          .from(devices)
++          .where(
++            and(
++              eq(devices.deviceId, deviceId),
++              eq(devices.userId, userId),
++              isNull(devices.workspaceId),
++            ),
++          )
++          .for('update');
++        if (!registration) throw new TRPCError({ code: 'NOT_FOUND' });
++        const row = await client.get(userId, deviceId);
++        if (input.action !== 'destroy') {
++          if (!row) throw new TRPCError({ code: 'NOT_FOUND' });
++          await client.setState(
++            row,
++            'Suspended',
++            input.action === 'resize' ? input.profile : undefined,
++          );
++          return { deleted: false };
++        }
++        if (input.confirmation !== deviceId) throw new TRPCError({ code: 'BAD_REQUEST' });
++        // Keep the registration until Kubernetes confirms deletion, including finalizers.
++        if (row) {
++          if (!row.metadata.deletionTimestamp) await client.remove(row);
++          if (await client.get(userId, deviceId)) return { deleted: false };
++        }
++        await new DeviceDeletionRepository(tx, userId).deletePersonalDevice(deviceId);
++        const [env] = await tx
++          .select({ id: environments.id })
++          .from(environmentInstances)
++          .innerJoin(environments, eq(environmentInstances.environmentId, environments.id))
++          .where(
++            and(
++              eq(environments.userId, userId),
++              isNull(environments.workspaceId),
++              eq(environmentInstances.providerResourceId, deviceId),
++              eq(environmentInstances.providerScope, client.config.namespace),
++            ),
++          );
++        if (!env) throw new TRPCError({ code: 'CONFLICT' });
++        await tx
++          .delete(environmentInstances)
++          .where(
++            and(
++              eq(environmentInstances.environmentId, env.id),
++              eq(environmentInstances.providerResourceId, deviceId),
++              eq(environmentInstances.providerScope, client.config.namespace),
++            ),
++          );
++        const [other] = await tx
++          .select({ id: environmentInstances.id })
++          .from(environmentInstances)
++          .where(eq(environmentInstances.environmentId, env.id))
++          .limit(1);
++        if (!other)
++          await tx
++            .delete(environments)
++            .where(
++              and(
++                eq(environments.id, env.id),
++                eq(environments.name, deviceId),
++                eq(environments.enabled, false),
++              ),
++            );
++        return { deleted: true };
++      });
++    }),
++};
+diff --git a/apps/server/src/routers/lambda/device/registry.ts b/apps/server/src/routers/lambda/device/registry.ts
+index 6e5c73244a..bed24b7dd9 100644
+--- a/apps/server/src/routers/lambda/device/registry.ts
++++ b/apps/server/src/routers/lambda/device/registry.ts
+@@ -1,3 +1,4 @@
++import { rcProcedures } from './rc';
+ import type {
+   DeviceChannel,
+   DeviceEnroller,
+@@ -127,6 +128,7 @@ const resolveRunUserIds = async (
+ const RUNNING_SUMMARY_LIMIT = 500;
+
+ export const registryRouter = router({
++  ...rcProcedures,
+   /**
+    * What the device is doing for the caller: topics running on it right now
+    * and the agents routed to it. Both reads go through the regular content
+@@ -537,6 +539,12 @@ export const registryRouter = router({
+   removeDevice: deviceProcedure
+     .input(z.object({ deviceId: z.string() }))
+     .mutation(async ({ ctx, input }) => {
++      if (/^rc-[a-f0-9]{32}$/.test(input.deviceId)) {
++        throw new TRPCError({
++          code: 'FORBIDDEN',
++          message: 'Destroy this computer from its RC controls.',
++        });
++      }
+       const removed = await new DeviceDeletionRepository(
+         ctx.serverDB,
+         ctx.userId,
+diff --git a/apps/server/src/services/rc/access.test.ts b/apps/server/src/services/rc/access.test.ts
+new file mode 100644
+index 0000000000..d7ba567558
+--- /dev/null
++++ b/apps/server/src/services/rc/access.test.ts
+@@ -0,0 +1,52 @@
++import { afterEach, expect, it, vi } from 'vitest';
++
++import { personalClient, requireDevice } from './index';
++import { readConfig } from './workspace';
++
++vi.mock('./workspace', async (importActual) => ({
++  ...(await importActual<typeof import('./workspace')>()),
++  readConfig: vi.fn(),
++}));
++vi.mock('./kubernetes', () => ({ kubeRequest: vi.fn() }));
++vi.mock('@/database/core/web-server', () => ({ getServerDB: vi.fn() }));
++vi.mock('@/libs/trpc/utils/internalJwt', () => ({ signManagedDeviceToken: vi.fn() }));
++
++const profile = { cpuCores: 1, memoryGiB: 2, storageGiB: 10 };
++const config = {
++  dockerGiB: 10,
++  gateway: 'https://gateway.example.invalid',
++  image: 'example.invalid/agent:fixture',
++  maxDevices: 1,
++  namespace: 'tests',
++  profiles: { small: profile },
++  runtimeClass: 'test',
++  server: 'https://server.example.invalid',
++  storageClass: 'test',
++  users: ['alice'],
++};
++afterEach(() => vi.clearAllMocks());
++
++it('requires explicit membership and never falls back from workspace scope to the personal pool', () => {
++  vi.mocked(readConfig).mockReturnValue(undefined);
++  expect(personalClient({ userId: 'alice' })).toBeUndefined();
++  vi.mocked(readConfig).mockReturnValue(config);
++  expect(personalClient({ userId: 'alice' })).toBeDefined();
++  expect(personalClient({ userId: 'bob' })).toBeUndefined();
++  expect(personalClient({ userId: 'alice', workspaceId: 'other' })).toBeUndefined();
++});
++
++it('rejects unrecognized IDs and workspace callers before any DB or Kubernetes operation', async () => {
++  vi.mocked(readConfig).mockReturnValue(config);
++  const select = vi.fn();
++  const db = { select } as unknown as Parameters<typeof requireDevice>[0];
++  for (const [userId, workspaceId, id] of [
++    ['alice', 'other', 'rc-' + 'a'.repeat(32)],
++    ['alice', undefined, 'rc-../other'],
++    ['bob', undefined, 'rc-' + 'b'.repeat(32)],
++  ] as const) {
++    await expect(requireDevice(db, { userId, workspaceId }, id!)).rejects.toMatchObject({
++      code: 'NOT_FOUND',
++    });
++  }
++  expect(select).not.toHaveBeenCalled();
++});
+diff --git a/apps/server/src/services/rc/index.ts b/apps/server/src/services/rc/index.ts
+new file mode 100644
+index 0000000000..d5b76ce977
+--- /dev/null
++++ b/apps/server/src/services/rc/index.ts
+@@ -0,0 +1,208 @@
++import type { LobeChatDatabase } from '@lobechat/database';
++import {
++  MANAGED_CLOUD_CLUSTER_PROVIDER_V1,
++  MANAGED_CLOUD_DEVICE_IDENTITY_SOURCE,
++  type ManagedDeviceRuntimeInfo,
++} from '@lobechat/types';
++import { TRPCError } from '@trpc/server';
++import { and, eq, exists, isNull, like } from 'drizzle-orm';
++import { randomUUID } from 'node:crypto';
++
++import type {
++  ManagedDeviceProvider,
++  ManagedDeviceScope,
++  ManagedDeviceTokenRequest,
++  ManagedDeviceTokenResult,
++} from '@/business/server/managedDevice';
++import { getServerDB } from '@/database/core/web-server';
++import { devices, environmentInstances, environments, users } from '@/database/schemas';
++import { signManagedDeviceToken } from '@/libs/trpc/utils/internalJwt';
++
++import { kubeRequest } from './kubernetes';
++import { canIssue, idPattern, readConfig, runtimeInfo, WorkspaceClient } from './workspace';
++
++export function personalClient(scope: ManagedDeviceScope) {
++  const config = readConfig();
++  if (!config || scope.workspaceId || !config.users.includes(scope.userId)) return;
++  return new WorkspaceClient(config, kubeRequest);
++}
++
++function owned(userId: string) {
++  return and(
++    eq(devices.userId, userId),
++    isNull(devices.workspaceId),
++    eq(devices.ownerType, 'user'),
++    eq(devices.ownerId, userId),
++    eq(devices.identitySource, MANAGED_CLOUD_DEVICE_IDENTITY_SOURCE),
++    like(devices.deviceId, 'rc-%'),
++  );
++}
++
++export async function requireDevice(db: LobeChatDatabase, scope: ManagedDeviceScope, id: string) {
++  const client = personalClient(scope);
++  if (client && idPattern.test(id)) {
++    const [device] = await db
++      .select({ id: devices.id })
++      .from(devices)
++      .where(
++        and(
++          owned(scope.userId),
++          eq(devices.deviceId, id),
++          exists(
++            db
++              .select({ id: environmentInstances.id })
++              .from(environmentInstances)
++              .innerJoin(environments, eq(environmentInstances.environmentId, environments.id))
++              .where(
++                and(
++                  eq(environments.userId, scope.userId),
++                  isNull(environments.workspaceId),
++                  eq(environmentInstances.kind, 'cluster'),
++                  eq(environmentInstances.provider, MANAGED_CLOUD_CLUSTER_PROVIDER_V1),
++                  eq(environmentInstances.providerScope, client.config.namespace),
++                  eq(environmentInstances.providerResourceId, id),
++                ),
++              ),
++          ),
++        ),
++      );
++    if (device) return client;
++  }
++  throw new TRPCError({ code: 'NOT_FOUND' });
++}
++
++export async function createComputer(
++  db: LobeChatDatabase,
++  scope: ManagedDeviceScope,
++  input: { name: string; profile: string },
++) {
++  const client = personalClient(scope);
++  if (!client || !Object.hasOwn(client.config.profiles, input.profile))
++    throw new TRPCError({ code: 'FORBIDDEN' });
++  const { userId } = scope;
++  const deviceId = 'rc-' + randomUUID().replaceAll('-', '');
++  // Commit the registration before the first remote write. A timed-out POST must
++  // leave a visible, owner-removable handle, never a second untracked machine.
++  await db.transaction(async (tx) => {
++    await tx.select({ id: users.id }).from(users).where(eq(users.id, userId)).for('update');
++    const existing = await tx.select({ id: devices.id }).from(devices).where(owned(userId));
++    if (existing.length >= client.config.maxDevices)
++      throw new TRPCError({ code: 'CONFLICT', message: 'RC quota reached' });
++    const [env] = await tx
++      .insert(environments)
++      .values({
++        configuration: {},
++        enabled: false,
++        name: deviceId,
++        userId,
++      })
++      .returning({ id: environments.id });
++    await tx.insert(environmentInstances).values({
++      configurationSnapshot: {},
++      environmentId: env.id,
++      kind: 'cluster',
++      name: deviceId,
++      provider: MANAGED_CLOUD_CLUSTER_PROVIDER_V1,
++      providerResourceId: deviceId,
++      providerScope: client.config.namespace,
++      workingDirectory: '/home/agent',
++    });
++    await tx.insert(devices).values({
++      deviceId,
++      friendlyName: input.name,
++      identitySource: MANAGED_CLOUD_DEVICE_IDENTITY_SOURCE,
++      ownerId: userId,
++      ownerType: 'user',
++      platform: 'linux',
++      userId,
++    });
++  });
++  try {
++    await db.transaction(async (tx) => {
++      const [registration] = await tx
++        .select({ id: devices.id })
++        .from(devices)
++        .where(and(owned(userId), eq(devices.deviceId, deviceId)))
++        .for('update');
++      if (!registration) throw new TRPCError({ code: 'NOT_FOUND' });
++      await client.create(userId, deviceId, input.profile);
++    });
++  } catch {
++    throw new TRPCError({
++      code: 'INTERNAL_SERVER_ERROR',
++      message:
++        'RC provisioning incomplete. Inspect the failed device and destroy it before retrying.',
++    });
++  }
++  return { deviceId, friendlyName: input.name };
++}
++
++async function listRuntimeInfo(scope: ManagedDeviceScope) {
++  const client = personalClient(scope);
++  const info: Record<string, ManagedDeviceRuntimeInfo> = {};
++  if (!client) return info;
++  const db = await getServerDB();
++  const rows = await db
++    .select({ deviceId: devices.deviceId })
++    .from(devices)
++    .where(owned(scope.userId));
++  await Promise.all(
++    rows.map(async ({ deviceId }) => {
++      const row = await client.get(scope.userId, deviceId);
++      info[deviceId] = row ? runtimeInfo(row) : { phase: 'failed' };
++    }),
++  );
++  return info;
++}
++
++export const rcProvider: ManagedDeviceProvider = {
++  isAvailable: async () => Boolean(readConfig()),
++  listRuntimeInfo,
++  listStates: async (scope) =>
++    Object.fromEntries(
++      Object.entries(await listRuntimeInfo(scope)).map(([id, info]) => [
++        id,
++        info.phase ?? 'failed',
++      ]),
++    ),
++  wake: async (scope, id) => {
++    const client = await requireDevice(await getServerDB(), scope, id);
++    const row = await client.get(scope.userId, id);
++    if (!row) throw new Error('Workspace missing');
++    await client.setState(row, 'Running');
++  },
++};
++
++export async function issueToken({
++  deviceId,
++  secret,
++}: ManagedDeviceTokenRequest): Promise<ManagedDeviceTokenResult> {
++  const config = readConfig();
++  if (!config) return { status: 'unavailable' };
++  if (idPattern.test(deviceId)) {
++    const db = await getServerDB();
++    const [device] = await db
++      .select({ userId: devices.userId })
++      .from(devices)
++      .where(
++        and(
++          eq(devices.deviceId, deviceId),
++          isNull(devices.workspaceId),
++          eq(devices.identitySource, MANAGED_CLOUD_DEVICE_IDENTITY_SOURCE),
++        ),
++      )
++      .limit(2)
++      .then((rows) => (rows.length === 1 ? rows : []));
++    const client =
++      device &&
++      (await requireDevice(db, device, deviceId).catch((error) => {
++        if (error instanceof TRPCError && error.code === 'NOT_FOUND') return;
++        throw error;
++      }));
++    if (device && client && canIssue(await client.get(device.userId, deviceId), secret)) {
++      const token = await signManagedDeviceToken({ deviceId, expiresIn: 300, sub: device.userId });
++      return { ...token, status: 'issued' };
++    }
++  }
++  return { status: 'invalid-credentials' };
++}
+diff --git a/apps/server/src/services/rc/kubernetes.ts b/apps/server/src/services/rc/kubernetes.ts
+new file mode 100644
+index 0000000000..4066cfe716
+--- /dev/null
++++ b/apps/server/src/services/rc/kubernetes.ts
+@@ -0,0 +1,57 @@
++import { readFile } from 'node:fs/promises';
++import { request } from 'node:https';
++
++import type { Request } from './workspace';
++
++// Dedicated projected service account volume; never fall back to the app's ambient account.
++export const kubeRequest: Request = async <T>(path: string, method = 'GET', body?: unknown) => {
++  const [ca, token] = await Promise.all([
++    readFile('/var/run/lobe-rc/ca.crt'),
++    readFile('/var/run/lobe-rc/token', 'utf8'),
++  ]);
++  return new Promise<T | undefined>((resolve, reject) => {
++    const req = request(
++      {
++        ca,
++        headers: {
++          'Authorization': 'Bearer ' + token.trim(),
++          'Content-Type': method === 'PATCH' ? 'application/merge-patch+json' : 'application/json',
++        },
++        hostname: 'kubernetes.default.svc',
++        method,
++        path,
++        signal: AbortSignal.timeout(5000),
++      },
++      (response) => {
++        const code = response.statusCode ?? 500;
++        response.on('error', reject);
++        if (code < 200 || code >= 300) {
++          response.resume();
++          if (code === 404 && ['GET', 'DELETE'].includes(method)) return resolve(undefined);
++          // API responses may echo the submitted Secret. Never forward or log them.
++          reject(new Error('RC API returned HTTP ' + code));
++          return;
++        }
++        if (method !== 'GET' && !path.endsWith('/workspaces')) {
++          response.resume();
++          resolve(undefined);
++          return;
++        }
++        let data = '';
++        response.setEncoding('utf8');
++        response.on('data', (chunk) => {
++          data += chunk;
++        });
++        response.on('end', () => {
++          try {
++            resolve(JSON.parse(data));
++          } catch {
++            reject(new Error('Invalid RC API response'));
++          }
++        });
++      },
++    );
++    req.on('error', reject);
++    req.end(body && JSON.stringify(body));
++  });
++};
+diff --git a/apps/server/src/services/rc/workspace.test.ts b/apps/server/src/services/rc/workspace.test.ts
+new file mode 100644
+index 0000000000..8cea1ecc3d
+--- /dev/null
++++ b/apps/server/src/services/rc/workspace.test.ts
+@@ -0,0 +1,160 @@
++import assert from 'node:assert/strict';
++import { test } from 'vitest';
++
++import {
++  canIssue,
++  idPattern,
++  readConfig,
++  runtimeInfo,
++  WorkspaceClient,
++  type Workspace,
++} from './workspace';
++
++const id = 'rc-' + 'a'.repeat(32);
++const config = {
++  dockerGiB: 12,
++  gateway: 'https://gateway.example.invalid',
++  image: 'example.invalid/runner:test',
++  maxDevices: 2,
++  namespace: 'test',
++  runtimeClass: 'test-runtime',
++  server: 'https://server.example.invalid',
++  storageClass: 'example',
++  users: ['alice'],
++  profiles: {
++    small: { cpuCores: 1, memoryGiB: 2, storageGiB: 20 },
++    medium: { cpuCores: 2, memoryGiB: 4, storageGiB: 20 },
++    large: { cpuCores: 4, memoryGiB: 8, storageGiB: 40 },
++  },
++};
++
++function fixture(failSecret = false) {
++  const calls: { path: string; method: string; body: any }[] = [];
++  let row: Workspace;
++  const client = new WorkspaceClient(
++    config,
++    async <T>(path: string, method = 'GET', body?: any) => {
++      calls.push({ body, method, path });
++      if (body?.kind === 'Workspace') {
++        row = structuredClone(body);
++        Object.assign(row.metadata, { generation: 1, resourceVersion: '2', uid: 'uid-1' });
++      }
++      if (failSecret && body?.kind === 'Secret') throw new Error('fixture failure');
++      if (method === 'PATCH') {
++        Object.assign(row.spec, body.spec);
++        Object.assign(row.metadata, body.metadata);
++      }
++      return row as T;
++    },
++  );
++  return { calls, client };
++}
++
++test('feature is opt-in; reject invalid limits, endpoints and injected resource requests', async () => {
++  assert.equal(readConfig(''), undefined);
++  assert.deepEqual(readConfig(JSON.stringify(config)), config);
++  for (const delta of [
++    { namespace: '../other' },
++    { users: [] },
++    { profiles: {} },
++    { maxDevices: -1 },
++    { server: 'http://remote.invalid' },
++    { gateway: 'https://user@example.invalid' },
++  ])
++    assert.throws(() => readConfig(JSON.stringify({ ...config, ...delta })));
++  const { calls, client } = fixture();
++  assert.equal(idPattern.test('../other'), false);
++  await assert.rejects(client.get('alice', '../other'));
++  await assert.rejects(client.create('alice', id, '__proto__'));
++  assert.equal(calls.length, 0);
++});
++
++test('provision a suspended guest, a per-guest Secret, then start with the selected resources', async () => {
++  const { calls, client } = fixture();
++  await client.create('alice', id, 'small');
++  assert.deepEqual(
++    calls.map((call) => call.method),
++    ['POST', 'POST', 'PATCH'],
++  );
++  const [creation, credential, wake] = calls;
++  const { spec } = creation.body;
++  assert.equal(spec.desiredState, 'Suspended');
++  assert.equal(spec.automountServiceAccountToken, false);
++  assert.equal(spec.runtimeClassName, config.runtimeClass);
++  assert.equal(spec.storage.size, '20Gi');
++  assert.equal(spec.docker.volume.size, '12Gi');
++  assert.deepEqual(spec.resources.limits, { cpu: '1', memory: '2Gi' });
++  assert.equal(spec.deleteAfterSuspended, undefined);
++  assert.deepEqual(spec.services[0].command, ['lh', 'connect', '--managed']);
++  assert.equal(spec.services[0].env.at(-1).valueFrom.secretKeyRef.name, id);
++  assert.equal(credential.body.metadata.ownerReferences[0].uid, 'uid-1');
++  assert.equal(wake.body.spec.desiredState, 'Running');
++  const row = (await client.get('alice', id))!;
++  const secret = credential.body.stringData.bootstrap;
++  assert.equal(JSON.stringify(creation.body).includes(secret), false);
++  assert.equal(canIssue(row, secret), true);
++  assert.equal(canIssue(row, 'wrong'), false);
++  await assert.rejects(client.get('bob', id), /owner/i);
++  await client.setState(row, 'Suspended');
++  assert.equal(canIssue(row, secret), false);
++  await assert.rejects(client.setState(row, 'Suspended', 'medium'));
++  row.status = {
++    conditions: [{ observedGeneration: 1, reason: 'Suspended', status: 'False', type: 'Ready' }],
++    observedGeneration: 1,
++  };
++  assert.equal(runtimeInfo(row).phase, 'suspended');
++  await assert.rejects(client.setState(row, 'Suspended', 'large'));
++  await client.setState(row, 'Suspended', 'medium');
++  const resize = calls.at(-1)!.body;
++  assert.equal(resize.spec.storage, undefined);
++  assert.equal(resize.spec.resources.limits.cpu, '2');
++  assert.equal(resize.metadata.resourceVersion, '2');
++  await client.setState(row, 'Running');
++  const count = calls.length;
++  await client.setState(row, 'Running');
++  assert.equal(calls.length, count);
++  row.metadata.deletionTimestamp = '2030-01-01T00:00:00Z';
++  assert.equal(canIssue(row, secret), false);
++  await assert.rejects(client.setState(row, 'Running'));
++  await client.remove(row);
++  assert.equal(calls.at(-1)!.body.preconditions.uid, 'uid-1');
++});
++
++test('failed Secret registration never boots the guest', async () => {
++  const { calls, client } = fixture(true);
++  await assert.rejects(client.create('alice', id, 'small'));
++  assert.deepEqual(
++    calls.map((call) => call.method),
++    ['POST', 'POST'],
++  );
++});
++
++test('ignore stale status, reject foreign ownership and block storage mutations', async () => {
++  const { client, calls } = fixture();
++  await client.create('alice', id, 'small');
++  const row = (await client.get('alice', id))!;
++  await assert.rejects(client.get('mallory', id));
++  row.spec.desiredState = 'Suspended';
++  row.metadata.generation = 3;
++  row.status = {
++    observedGeneration: 3,
++    conditions: [{ observedGeneration: 2, reason: 'Suspended', status: 'False', type: 'Ready' }],
++  };
++  assert.equal(runtimeInfo(row).phase, 'suspending');
++  const count = calls.length;
++  await assert.rejects(client.setState(row, 'Suspended', 'medium'));
++  await assert.rejects(client.setState(row, 'Suspended', 'large'));
++  assert.equal(calls.length, count);
++});
++
++test('one workspace cannot exchange another workspace bootstrap credential', async () => {
++  const first = fixture();
++  const second = fixture();
++  const another = 'rc-' + 'b'.repeat(32);
++  await first.client.create('alice', id, 'small');
++  await second.client.create('alice', another, 'small');
++  const other = await second.client.get('alice', another);
++  const secret = Object.values(first.calls[1].body.stringData)[0] as string;
++  assert.equal(canIssue(other, secret), false);
++  assert.equal(canIssue(undefined, secret), false);
++});
+diff --git a/apps/server/src/services/rc/workspace.ts b/apps/server/src/services/rc/workspace.ts
+new file mode 100644
+index 0000000000..f15f65bf7e
+--- /dev/null
++++ b/apps/server/src/services/rc/workspace.ts
+@@ -0,0 +1,235 @@
++import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
++
++export const apiVersion = 'workspaces.rc.ayaka.io/v1alpha1';
++export const idPattern = /^rc-[a-f0-9]{32}$/;
++export const digest = (value: string) => createHash('sha256').update(value).digest('hex');
++export const ownerKey = (userId: string) => digest(userId).slice(0, 40);
++export type Profile = { cpuCores: number; memoryGiB: number; storageGiB: number };
++export type Config = {
++  dockerGiB: number;
++  gateway: string;
++  image: string;
++  maxDevices: number;
++  namespace: string;
++  profiles: Record<string, Profile>;
++  runtimeClass: string;
++  server: string;
++  storageClass: string;
++  users: string[];
++};
++export type Workspace = {
++  metadata: {
++    annotations: Record<string, string>;
++    deletionTimestamp?: string;
++    generation?: number;
++    name: string;
++    resourceVersion: string;
++    uid: string;
++  };
++  spec: { desiredState: 'Suspended' | 'Running' };
++  status?: {
++    conditions?: { type: string; status: string; reason?: string; observedGeneration?: number }[];
++    observedGeneration?: number;
++  };
++};
++export type Request = <T = Workspace>(
++  path: string,
++  method?: string,
++  body?: unknown,
++) => Promise<T | undefined>;
++
++export function readConfig(raw = process.env.LOBE_RC_CONFIG): Config | undefined {
++  if (!raw) return;
++  const c: Config = JSON.parse(raw);
++  const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
++  const dns = (s: string) => typeof s === 'string' && /^[a-z0-9][-a-z0-9.]*$/.test(s);
++  if (
++    !dns(c.namespace) ||
++    !dns(c.runtimeClass) ||
++    !dns(c.storageClass) ||
++    typeof c.image !== 'string' ||
++    !c.image.trim() ||
++    !positive(c.maxDevices) ||
++    !positive(c.dockerGiB) ||
++    !Array.isArray(c.users) ||
++    !c.users.length ||
++    !c.users.every((user) => typeof user === 'string' && user.trim()) ||
++    !Object.keys(c.profiles).length ||
++    ![c.server, c.gateway].every((value) => {
++      const url = new URL(value);
++      return (
++        url.protocol === 'https:' && !url.username && !url.password && !url.search && !url.hash
++      );
++    })
++  )
++    throw new Error('Invalid RC configuration');
++  for (const [name, p] of Object.entries(c.profiles)) {
++    if (!/^[a-z0-9-]{1,40}$/.test(name) || ![p.cpuCores, p.memoryGiB, p.storageGiB].every(positive))
++      throw new Error('Invalid RC profile');
++  }
++  return c;
++}
++
++export function runtimeInfo(row: Workspace) {
++  const conditions = row.status?.conditions || [];
++  const suspended = row.spec.desiredState === 'Suspended';
++  const current =
++    row.metadata.generation !== undefined &&
++    row.status?.observedGeneration === row.metadata.generation &&
++    conditions.some(
++      (item) => item.type === 'Ready' && item.observedGeneration === row.metadata.generation,
++    );
++  const condition = conditions.find((item) => item.type === 'Ready');
++  const phase = row.metadata.deletionTimestamp
++    ? 'deleting'
++    : !current
++      ? suspended
++        ? 'suspending'
++        : 'waking'
++      : suspended
++        ? condition?.status === 'False' && condition.reason === 'Suspended'
++          ? 'suspended'
++          : 'suspending'
++        : condition?.status === 'True'
++          ? 'running'
++          : condition?.reason?.includes('Failed')
++            ? 'failed'
++            : 'pending';
++  return { phase, spec: JSON.parse(row.metadata.annotations['lobe.dev/spec']) as Profile } as const;
++}
++
++export class WorkspaceClient {
++  readonly base: string;
++  constructor(
++    readonly config: Config,
++    readonly request: Request,
++  ) {
++    this.base = '/apis/' + apiVersion + '/namespaces/' + config.namespace + '/workspaces';
++  }
++
++  async get(userId: string, id: string) {
++    if (!idPattern.test(id)) throw new Error('Invalid RC device');
++    const row = await this.request(this.base + '/' + id);
++    if (
++      row &&
++      (row.metadata.name !== id ||
++        row.metadata.annotations?.['lobe.dev/owner'] !== ownerKey(userId))
++    )
++      throw new Error('RC ownership mismatch');
++    return row;
++  }
++
++  async create(userId: string, id: string, profile: string) {
++    const c = this.config;
++    const spec = Object.hasOwn(c.profiles, profile) && c.profiles[profile];
++    if (!spec || !idPattern.test(id)) throw new Error('Invalid device or profile');
++    const secret = randomBytes(32).toString('hex');
++    const resources = { cpu: String(spec.cpuCores), memory: spec.memoryGiB + 'Gi' };
++    // Start suspended so no guest starts before the device-specific Secret exists.
++    const row = await this.request(this.base, 'POST', {
++      apiVersion,
++      kind: 'Workspace',
++      metadata: {
++        name: id,
++        annotations: {
++          'lobe.dev/owner': ownerKey(userId),
++          'lobe.dev/credential': digest(secret),
++          'lobe.dev/spec': JSON.stringify(spec),
++        },
++      },
++      spec: {
++        automountServiceAccountToken: false,
++        desiredState: 'Suspended',
++        docker: {
++          enabled: true,
++          volume: { size: c.dockerGiB + 'Gi', storageClassName: c.storageClass },
++        },
++        image: c.image,
++        resources: { limits: resources, requests: resources },
++        runtimeClassName: c.runtimeClass,
++        services: [
++          {
++            name: 'lobehub',
++            command: ['lh', 'connect', '--managed'],
++            workingDirectory: '/home/agent',
++            env: [
++              { name: 'LOBEHUB_SERVER', value: c.server },
++              { name: 'LOBEHUB_DEVICE_GATEWAY_URL', value: c.gateway },
++              { name: 'LOBEHUB_MANAGED_DEVICE_ID', value: id },
++              {
++                name: 'LOBEHUB_MANAGED_DEVICE_SECRET',
++                valueFrom: { secretKeyRef: { key: 'bootstrap', name: id } },
++              },
++            ],
++          },
++        ],
++        storage: {
++          size: spec.storageGiB + 'Gi',
++          storageClassName: c.storageClass,
++          volumeMode: 'Filesystem',
++        },
++      },
++    });
++    if (!row?.metadata.uid) throw new Error('RC did not acknowledge creation');
++    await this.request('/api/v1/namespaces/' + c.namespace + '/secrets', 'POST', {
++      apiVersion: 'v1',
++      kind: 'Secret',
++      metadata: {
++        name: id,
++        ownerReferences: [{ apiVersion, kind: 'Workspace', name: id, uid: row.metadata.uid }],
++      },
++      stringData: { bootstrap: secret },
++    });
++    await this.setState(row, 'Running');
++  }
++
++  async setState(
++    row: Workspace,
++    desiredState: Workspace['spec']['desiredState'],
++    profile?: string,
++  ) {
++    if (row.metadata.deletionTimestamp) throw new Error('Device is being deleted');
++    const annotations = row.metadata.annotations;
++    const spec =
++      profile && Object.hasOwn(this.config.profiles, profile)
++        ? this.config.profiles[profile]
++        : undefined;
++    if (
++      profile &&
++      (!spec ||
++        runtimeInfo(row).phase !== 'suspended' ||
++        runtimeInfo(row).spec.storageGiB !== spec.storageGiB)
++    )
++      throw new Error('Suspend first and keep the existing storage size');
++    if (!spec && row.spec.desiredState === desiredState) return;
++    if (!row.metadata.resourceVersion) throw new Error('Missing workspace version');
++    const limits = spec && { cpu: String(spec.cpuCores), memory: spec.memoryGiB + 'Gi' };
++    await this.request(this.base + '/' + row.metadata.name, 'PATCH', {
++      metadata: {
++        resourceVersion: row.metadata.resourceVersion,
++        ...(spec && { annotations: { ...annotations, 'lobe.dev/spec': JSON.stringify(spec) } }),
++      },
++      spec: { desiredState, ...(limits && { resources: { limits, requests: limits } }) },
++    });
++  }
++
++  async remove(row: Workspace) {
++    if (!row.metadata.uid) throw new Error('Missing workspace UID');
++    await this.request(this.base + '/' + row.metadata.name, 'DELETE', {
++      apiVersion: 'v1',
++      kind: 'DeleteOptions',
++      preconditions: { uid: row.metadata.uid },
++      propagationPolicy: 'Foreground',
++    });
++  }
++}
++
++export function canIssue(row: Workspace | undefined, secret: string) {
++  if (!row || row.metadata.deletionTimestamp || row.spec.desiredState !== 'Running') return false;
++  const hash = row.metadata.annotations['lobe.dev/credential'];
++  return (
++    !!hash &&
++    /^[a-f0-9]{64}$/.test(hash) &&
++    timingSafeEqual(Buffer.from(digest(secret)), Buffer.from(hash))
++  );
++}
+diff --git a/packages/business-server/src/managedDevice.ts b/packages/business-server/src/managedDevice.ts
+index 685d6245d0..5af885fa96 100644
+--- a/packages/business-server/src/managedDevice.ts
++++ b/packages/business-server/src/managedDevice.ts
+@@ -1,14 +1,10 @@
++import { issueToken, rcProvider } from '@/server/services/rc';
+ import type { LobeChatDatabase } from '@lobechat/database';
+ import type { ManagedDevicePhase, ManagedDeviceRuntimeInfo } from '@lobechat/types';
+
+ export type { ManagedDeviceRuntimeInfo } from '@lobechat/types';
+
+-/**
+- * Managed cloud devices are devices the platform creates and runs in the
+- * cloud. The open-source build has none, so every default below answers as if
+- * the capability does not exist. A deployment that offers managed devices
+- * overrides this module through its own `@/business/server/...` mapping.
+- */
++/** RC is available only for explicitly configured personal accounts. */
+
+ /** Whose managed devices a call is about: a person, or a workspace they act in. */
+ export interface ManagedDeviceScope {
+@@ -113,11 +109,7 @@ export interface ManagedDeviceProvider {
+   wake: (scope: ManagedDeviceScope, deviceId: string) => Promise<void>;
+ }
+
+-export const managedDeviceProvider: ManagedDeviceProvider = {
+-  isAvailable: async () => false,
+-  listStates: async () => ({}),
+-  wake: async () => {},
+-};
++export const managedDeviceProvider: ManagedDeviceProvider = rcProvider;
+
+ /** Credentials a managed device presents to get its device-gateway token. */
+ export interface ManagedDeviceTokenRequest {
+@@ -139,9 +131,7 @@ export type ManagedDeviceTokenResult =
+  * Server login verifiers reject its `purpose`. A token signed in a different
+  * way can pass as a user login.
+  */
+-export const exchangeManagedDeviceToken = async (
+-  _request: ManagedDeviceTokenRequest,
+-): Promise<ManagedDeviceTokenResult> => ({ status: 'unavailable' });
++export const exchangeManagedDeviceToken = issueToken;
+
+ /**
+  * A managed cloud device whose `devices` row was just deleted. `userId` is the
+diff --git a/src/business/client/features/ManagedDeviceCreateEntry.tsx b/src/business/client/features/ManagedDeviceCreateEntry.tsx
+index ac7f9c5a37..09955581d3 100644
+--- a/src/business/client/features/ManagedDeviceCreateEntry.tsx
++++ b/src/business/client/features/ManagedDeviceCreateEntry.tsx
+@@ -1,6 +1,8 @@
+ 'use client';
+
+ import type { DeviceScope, DeviceVisibility } from '@lobechat/types';
++import { Button } from '@lobehub/ui';
++import { openComputer, useRcProfiles } from './RcComputer';
+ import { memo } from 'react';
+
+ export type ManagedDeviceCreateSurface = 'agent_env' | 'chat_switcher' | 'device_list';
+@@ -33,16 +35,20 @@ export interface ManagedDeviceCreateEntryProps {
+   visibility?: DeviceVisibility;
+ }
+
+-/**
+- * An entry for creating or unlocking a managed cloud device, rendered at the
+- * slot given by `placement`.
+- *
+- * Nothing in the open-source build: it has no managed device provider.
+- * Downstream builds override this module through their own `@/business/...`
+- * mapping.
+- */
+-const ManagedDeviceCreateEntry = memo<ManagedDeviceCreateEntryProps>(() => null);
+-
+-ManagedDeviceCreateEntry.displayName = 'ManagedDeviceCreateEntry';
++const ManagedDeviceCreateEntry = memo<ManagedDeviceCreateEntryProps>((props) => {
++  const options = useRcProfiles(props.scope === 'personal');
++  if (!options) return null;
++  return (
++    <Button
++      size={props.size}
++      onClick={(event) => {
++        event.stopPropagation();
++        openComputer({ ...props, options });
++      }}
++    >
++      创建云电脑
++    </Button>
++  );
++});
+
+ export default ManagedDeviceCreateEntry;
+diff --git a/src/business/client/features/ManagedDeviceResizeAction.tsx b/src/business/client/features/ManagedDeviceResizeAction.tsx
+index 7e2172e02f..0ce06b0955 100644
+--- a/src/business/client/features/ManagedDeviceResizeAction.tsx
++++ b/src/business/client/features/ManagedDeviceResizeAction.tsx
+@@ -1,6 +1,8 @@
+ 'use client';
+
+ import type { DeviceListItem } from '@lobechat/types';
++import { Button } from '@lobehub/ui';
++import { openComputer, useRcProfiles } from './RcComputer';
+ import { memo } from 'react';
+
+ export interface ManagedDeviceResizeActionProps {
+@@ -8,14 +10,14 @@ export interface ManagedDeviceResizeActionProps {
+   device: DeviceListItem;
+ }
+
+-/**
+- * Resize action rendered in the managed cloud device detail header.
+- *
+- * Nothing in the open-source build: it has no managed device provider.
+- * Downstream builds override this module through `@/business/...`.
+- */
+-const ManagedDeviceResizeAction = memo<ManagedDeviceResizeActionProps>(() => null);
+-
+-ManagedDeviceResizeAction.displayName = 'ManagedDeviceResizeAction';
++const ManagedDeviceResizeAction = memo<ManagedDeviceResizeActionProps>(({ device }) => {
++  const options = useRcProfiles(device.scope === 'personal');
++  if (!options || !/^rc-[a-f0-9]{32}$/.test(device.deviceId)) return null;
++  return (
++    <Button size="small" onClick={() => openComputer({ device, options })}>
++      管理云电脑
++    </Button>
++  );
++});
+
+ export default ManagedDeviceResizeAction;
+diff --git a/src/business/client/features/RcComputer.tsx b/src/business/client/features/RcComputer.tsx
+new file mode 100644
+index 0000000000..ffbfa8bb45
+--- /dev/null
++++ b/src/business/client/features/RcComputer.tsx
+@@ -0,0 +1,206 @@
++'use client';
++
++import type { DeviceListItem } from '@lobechat/types';
++import { createModal, useModalContext } from '@lobehub/ui';
++import { Button, Flexbox, Input, Select } from '@lobehub/ui';
++import { useState } from 'react';
++import useSWR from 'swr';
++
++import { createWorkspaceLambdaClient } from '@/libs/trpc/client';
++import { deviceService } from '@/services/device';
++import { getDeviceStoreState } from '@/store/device';
++
++import type { ManagedDeviceCreateEntryProps } from './ManagedDeviceCreateEntry';
++
++const client = () => createWorkspaceLambdaClient(null).device;
++const loadProfiles = () => client().rcProfiles.query();
++type Options = NonNullable<Awaited<ReturnType<typeof loadProfiles>>>;
++type Props = Partial<ManagedDeviceCreateEntryProps> & { device?: DeviceListItem; options: Options };
++
++export const useRcProfiles = (personal: boolean) =>
++  useSWR(personal ? 'device/rcProfiles' : null, loadProfiles, { revalidateOnFocus: false }).data;
++
++const ComputerForm = ({ defaultName, device, onCreated, options }: Props) => {
++  const { close } = useModalContext();
++  const [name, setName] = useState(defaultName || 'Agent');
++  const [profile, setProfile] = useState<string>();
++  const [confirmation, setConfirmation] = useState('');
++  const [error, setError] = useState('');
++  const [busy, setBusy] = useState(false);
++  const [deleting, setDeleting] = useState(device?.managedPhase === 'deleting');
++  const [confirmDelete, setConfirmDelete] = useState(false);
++  const choices = Object.entries(options.profiles)
++    .filter(([, spec]) => !device || spec.storageGiB === device.managedSpec?.storageGiB)
++    .map(([value, spec]) => ({
++      label:
++        value +
++        ' · ' +
++        spec.cpuCores +
++        ' CPU / ' +
++        spec.memoryGiB +
++        ' GiB RAM / ' +
++        spec.storageGiB +
++        ' GiB home / ' +
++        options.dockerGiB +
++        ' GiB Docker',
++      value,
++    }));
++
++  const run = async (operation: () => Promise<unknown>) => {
++    if (busy) return;
++    setBusy(true);
++    setError('');
++    try {
++      await operation();
++      close();
++    } catch (err) {
++      setError(err instanceof Error ? err.message : 'RC operation failed');
++    } finally {
++      setBusy(false);
++      void getDeviceStoreState()
++        .refreshDevices()
++        .catch(() => undefined);
++    }
++  };
++
++  if (device && (confirmDelete || deleting)) {
++    const deviceId = device.deviceId;
++    return (
++      <Flexbox gap={12}>
++        <strong>
++          {deleting
++            ? '正在销毁，请稍后刷新状态'
++            : '永久删除云电脑、主目录和 Docker 数据。输入下方设备 ID 确认。'}
++        </strong>
++        <code>{deviceId}</code>
++        {!deleting && (
++          <Input value={confirmation} onChange={(e) => setConfirmation(e.target.value)} />
++        )}
++        {error && <div role="alert">{error}</div>}
++        <Button
++          danger
++          disabled={!deleting && confirmation !== deviceId}
++          loading={busy}
++          onClick={() =>
++            run(async () => {
++              const result = await client().rcManage.mutate({
++                action: 'destroy',
++                confirmation: deviceId,
++                deviceId,
++              });
++              if (!result?.deleted) {
++                setDeleting(true);
++                throw new Error('等待 RC 释放资源，点击检查完成清理。');
++              }
++            })
++          }
++        >
++          {deleting ? '检查销毁状态' : '永久销毁'}
++        </Button>
++      </Flexbox>
++    );
++  }
++  const suspended = device?.managedPhase === 'suspended';
++  return (
++    <Flexbox gap={12}>
++      {!device && (
++        <Input
++          aria-label="云电脑名称"
++          maxLength={80}
++          value={name}
++          onChange={(e) => setName(e.target.value)}
++        />
++      )}
++      {(!device || suspended) && (
++        <Select
++          aria-label="资源规格"
++          options={choices}
++          placeholder="选择 CPU、内存和存储"
++          style={{ width: '100%' }}
++          value={profile}
++          onChange={(next) => setProfile(next as string)}
++        />
++      )}
++      {error && <div role="alert">{error}</div>}
++      {!device ? (
++        <Button
++          disabled={!profile || !name.trim()}
++          loading={busy}
++          type="primary"
++          onClick={() =>
++            run(async () => {
++              const created = await client().rcCreate.mutate({
++                name: name.trim(),
++                profile: profile!,
++              });
++              await getDeviceStoreState()
++                .refreshDevices()
++                .catch(() => undefined);
++              onCreated?.(created);
++            })
++          }
++        >
++          {onCreated ? '确认创建并选择' : '确认创建'}
++        </Button>
++      ) : (
++        <Flexbox horizontal gap={8} wrap={'wrap'}>
++          {suspended && (
++            <Button
++              disabled={busy || !profile}
++              onClick={() =>
++                run(() =>
++                  client().rcManage.mutate({
++                    action: 'resize',
++                    deviceId: device.deviceId,
++                    profile: profile!,
++                  }),
++                )
++              }
++            >
++              应用规格
++            </Button>
++          )}
++          {suspended || device.managedPhase === 'failed' ? (
++            <Button
++              disabled={busy}
++              onClick={() =>
++                run(() =>
++                  deviceService.wakeManagedDevice({ deviceId: device.deviceId, scope: 'personal' }),
++                )
++              }
++            >
++              唤醒
++            </Button>
++          ) : (
++            <Button
++              disabled={busy}
++              onClick={() =>
++                run(() =>
++                  client().rcManage.mutate({ action: 'suspend', deviceId: device.deviceId }),
++                )
++              }
++            >
++              暂停并保留磁盘
++            </Button>
++          )}
++          <Button danger disabled={busy} onClick={() => setConfirmDelete(true)}>
++            销毁…
++          </Button>
++        </Flexbox>
++      )}
++    </Flexbox>
++  );
++};
++
++export function openComputer(props: Props) {
++  props.onBeforeOpen?.();
++  createModal({
++    content: <ComputerForm {...props} />,
++    footer: null,
++    maskClosable: false,
++    title: props.device
++      ? '管理云电脑 · ' + (props.device.friendlyName || props.device.deviceId)
++      : '创建个人云电脑',
++    width: 'min(90vw, 540px)',
++  });
++}
+diff --git a/src/business/client/hooks/useManagedDeviceCreateAction.ts b/src/business/client/hooks/useManagedDeviceCreateAction.ts
+index 06d1aaebdf..1b6f126a8d 100644
+--- a/src/business/client/hooks/useManagedDeviceCreateAction.ts
++++ b/src/business/client/hooks/useManagedDeviceCreateAction.ts
+@@ -1,3 +1,4 @@
++import { openComputer, useRcProfiles } from '../features/RcComputer';
+ import type { DeviceScope, DeviceVisibility } from '@lobechat/types';
+
+ export interface ManagedDeviceCreateAction {
+@@ -7,15 +8,10 @@ export interface ManagedDeviceCreateAction {
+   open: () => void;
+ }
+
+-/**
+- * Creating a managed cloud device, as an action a menu can list: `null` when
+- * this deployment offers none.
+- *
+- * Nothing in the open-source build: it has no managed device provider.
+- * Downstream builds override this module through their own `@/business/...`
+- * mapping.
+- */
+-export const useManagedDeviceCreateAction = (_options: {
++export const useManagedDeviceCreateAction = (input: {
+   scope: DeviceScope;
+   visibility?: DeviceVisibility;
+-}): ManagedDeviceCreateAction | null => null;
++}): ManagedDeviceCreateAction | null => {
++  const options = useRcProfiles(input.scope === 'personal');
++  return options ? { locked: false, open: () => openComputer({ options }) } : null;
++};
+diff --git a/src/features/DeviceManager/DeviceManager.tsx b/src/features/DeviceManager/DeviceManager.tsx
+index 8e2fff75fd..17d4492030 100644
+--- a/src/features/DeviceManager/DeviceManager.tsx
++++ b/src/features/DeviceManager/DeviceManager.tsx
+@@ -1,4 +1,5 @@
+-'use client';
++import { useRcProfiles } from '@/business/client/features/RcComputer';
++('use client');
+
+ import { isDesktop } from '@lobechat/const';
+ import type { DeviceListItem, DeviceScope, DeviceVisibility } from '@lobechat/types';
+@@ -49,7 +50,6 @@ import { ICON_DISPLAY_SIZE, ICON_SIZE } from '@/const/iconSize';
+ import SettingsPageActions from '@/features/Settings/features/SettingsPageActions';
+ import { useDeviceList } from '@/store/device';
+ import { useElectronStore } from '@/store/electron';
+-import { serverConfigSelectors, useServerConfigStore } from '@/store/serverConfig';
+ import { densityTokens } from '@/styles/density.stylex';
+
+ import AddDeviceMenu from './AddDeviceMenu';
+@@ -317,11 +317,7 @@ const DeviceManager = memo<DeviceManagerProps>((props) => {
+   const { onConnect, onOpenDevice, scope } = props;
+   const { t } = useTranslation('setting');
+   const isWorkspace = scope === 'workspace';
+-  // Only the entry that creates a managed device is a business feature. Managed
+-  // devices that already exist still list and open here.
+-  const showManagedDeviceCreate = useServerConfigStore(
+-    serverConfigSelectors.enableBusinessFeatures,
+-  );
++  const showManagedDeviceCreate = Boolean(useRcProfiles(!isWorkspace));
+   const managedFeatured = useManagedDeviceFeatured(scope);
+   const isManagedFeatured = showManagedDeviceCreate && managedFeatured;
+
+diff --git a/src/features/DeviceManager/useDeviceMenuItems.tsx b/src/features/DeviceManager/useDeviceMenuItems.tsx
+index c4f87157d0..6f5820e243 100644
+--- a/src/features/DeviceManager/useDeviceMenuItems.tsx
++++ b/src/features/DeviceManager/useDeviceMenuItems.tsx
+@@ -191,13 +191,17 @@ export const useDeviceMenuItems = ({
+           ...visibilityItems,
+           ...adminSuspendItem,
+           ...shareItems,
+-          {
+-            danger: true,
+-            icon: <Icon icon={Trash2Icon} />,
+-            key: 'remove',
+-            label: t('devices.actions.remove'),
+-            onClick: handleRemove,
+-          },
++          ...(/^rc-[a-f0-9]{32}$/.test(device.deviceId)
++            ? []
++            : [
++                {
++                  danger: true,
++                  icon: <Icon icon={Trash2Icon} />,
++                  key: 'remove',
++                  label: t('devices.actions.remove'),
++                  onClick: handleRemove,
++                },
++              ]),
+         ]
+       : [];
+
+diff --git a/src/features/HeterogeneousAgent/ExecutionEnvironment/EnvironmentTargetSelect.tsx b/src/features/HeterogeneousAgent/ExecutionEnvironment/EnvironmentTargetSelect.tsx
+index 7d4e8f95ad..37d769897f 100644
+--- a/src/features/HeterogeneousAgent/ExecutionEnvironment/EnvironmentTargetSelect.tsx
++++ b/src/features/HeterogeneousAgent/ExecutionEnvironment/EnvironmentTargetSelect.tsx
+@@ -1,4 +1,5 @@
+-'use client';
++import { useRcProfiles } from '@/business/client/features/RcComputer';
++('use client');
+
+ import { isDesktop } from '@lobechat/const';
+ import { HETEROGENEOUS_TYPE_LABELS } from '@lobechat/heterogeneous-agents';
+@@ -41,7 +42,6 @@ import { isHeterogeneousSandboxExecutionAvailable } from '@/helpers/executionTar
+ import { useIsMobile } from '@/hooks/useIsMobile';
+ import { useAgentStore } from '@/store/agent';
+ import { useDeviceList } from '@/store/device';
+-import { serverConfigSelectors, useServerConfigStore } from '@/store/serverConfig';
+
+ import { getEnvironmentDeviceStatus, groupEnvironmentTargets } from './environmentTargets';
+ import type { ExecutionScope, ScopedTarget } from './executionScope';
+@@ -130,7 +130,7 @@ const EnvironmentTargetSelect = ({
+   const agent = useAgentStore((s) => s.agentMap[agentId]);
+   const { canManageAgent } = useAgentManagementAccess(agentId);
+   const isWorkspaceAgent = !!agent?.workspaceId;
+-  const managedDevicesEnabled = useServerConfigStore(serverConfigSelectors.enableBusinessFeatures);
++  const managedDevicesEnabled = Boolean(useRcProfiles(!isWorkspaceAgent));
+   const { data: devices, isConfirmed, isLoading } = useDeviceList();
+
+   const builtin = !providerType;
