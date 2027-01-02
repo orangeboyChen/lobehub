@@ -20,6 +20,7 @@
     - 待人工审批用 `critical` 并持续响铃，定时任务失败用 `timeSensitive`，熔断暂停的任务用 `critical`，生成任务完成用 `passive`
     - 除非确实是单用户实例，否则请设置 `BARK_USER_ID` —— 不设的话所有账号的通知都会推到这台手机上
   - `bark-completion-read-grace`：对话完成后先等 4 秒再发 Bark；原有客户端已确认读过同一回合时跳过推送，站内通知即时入库。
+  - `rc-managed-computer`: 在原生设备选择器中为个人 Agent 创建和绑定持久云电脑，支持选择规格、暂停、唤醒、调配和销毁。默认关闭，见[配置和隔离要求](./RC.md)。
   - `native-agent-approval`：符合条件的个人会话单工具审批通过 Bark 打开原生 App 审批页；仅本人可单次批准、拒绝或停止，网页端共用同一原子审批记录。审批链接 15 分钟有效；各 worker 须使用一致的现有 `KEY_VAULTS_SECRET`。未配置密钥或其他审批类型仍打开会话。
   - `agent-mail-html`：原生 Agent Mail 发送新邮件时支持完整 HTML 报表及对应纯文本正文，原有 Markdown 转换及审批逻辑不变。
 - 上游 PR：

@@ -105,6 +105,10 @@ jobs:
           pnpm exec vitest run --project server apps/server/src/services/mcp/index.negotiation.test.ts
           pnpm exec vitest run --project app src/libs/mcp/__tests__/client.negotiation.test.ts
 
+      - name: Test RC managed computers with a fake control plane
+        working-directory: source
+        run: pnpm exec vitest run --project server apps/server/src/services/rc/
+
       - name: Test native approval DB and runtime dispatch
         working-directory: source
         run: |
