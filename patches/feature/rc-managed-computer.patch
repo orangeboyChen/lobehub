@@ -600,14 +600,20 @@ index 0000000000..02eb2d0749
 +}
 diff --git a/apps/server/src/services/rc/kubernetes.ts b/apps/server/src/services/rc/kubernetes.ts
 new file mode 100644
-index 0000000000..4066cfe716
+index 0000000000..918e73b814
 --- /dev/null
 +++ b/apps/server/src/services/rc/kubernetes.ts
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,63 @@
 +import { readFile } from 'node:fs/promises';
 +import { request } from 'node:https';
 +
 +import type { Request } from './workspace';
++
++export class KubeApiError extends Error {
++  constructor(readonly status: number) {
++    super('RC API returned HTTP ' + status);
++  }
++}
 +
 +// Dedicated projected service account volume; never fall back to the app's ambient account.
 +export const kubeRequest: Request = async <T>(path: string, method = 'GET', body?: unknown) => {
@@ -635,7 +641,7 @@ index 0000000000..4066cfe716
 +          response.resume();
 +          if (code === 404 && ['GET', 'DELETE'].includes(method)) return resolve(undefined);
 +          // API responses may echo the submitted Secret. Never forward or log them.
-+          reject(new Error('RC API returned HTTP ' + code));
++          reject(new KubeApiError(code));
 +          return;
 +        }
 +        if (method !== 'GET' && !path.endsWith('/workspaces')) {
@@ -730,12 +736,14 @@ index 0000000000..80e7bc82ca
 +}
 diff --git a/apps/server/src/services/rc/workspace.test.ts b/apps/server/src/services/rc/workspace.test.ts
 new file mode 100644
-index 0000000000..8cea1ecc3d
+index 0000000000..c83ccf31a4
 --- /dev/null
 +++ b/apps/server/src/services/rc/workspace.test.ts
-@@ -0,0 +1,160 @@
+@@ -0,0 +1,253 @@
 +import assert from 'node:assert/strict';
 +import { test } from 'vitest';
++
++import { KubeApiError } from './kubernetes';
 +
 +import {
 +  canIssue,
@@ -764,7 +772,10 @@ index 0000000000..8cea1ecc3d
 +  },
 +};
 +
-+function fixture(failSecret = false) {
++function fixture(
++  failSecret = false,
++  controller?: (row: Workspace, method: string) => void | false,
++) {
 +  const calls: { path: string; method: string; body: any }[] = [];
 +  let row: Workspace;
 +  const client = new WorkspaceClient(
@@ -776,11 +787,15 @@ index 0000000000..8cea1ecc3d
 +        Object.assign(row.metadata, { generation: 1, resourceVersion: '2', uid: 'uid-1' });
 +      }
 +      if (failSecret && body?.kind === 'Secret') throw new Error('fixture failure');
++      if (controller?.(row, method) === false) return undefined;
 +      if (method === 'PATCH') {
++        if (body.metadata.resourceVersion !== row.metadata.resourceVersion)
++          throw new KubeApiError(409);
 +        Object.assign(row.spec, body.spec);
 +        Object.assign(row.metadata, body.metadata);
 +      }
-+      return row as T;
++      // Real API replies are snapshots, not references into the controller's state.
++      return (controller ? structuredClone(row) : row) as T;
 +    },
 +  );
 +  return { calls, client };
@@ -810,9 +825,9 @@ index 0000000000..8cea1ecc3d
 +  await client.create('alice', id, 'small');
 +  assert.deepEqual(
 +    calls.map((call) => call.method),
-+    ['POST', 'POST', 'PATCH'],
++    ['POST', 'POST', 'GET', 'PATCH'],
 +  );
-+  const [creation, credential, wake] = calls;
++  const [creation, credential, , wake] = calls;
 +  const { spec } = creation.body;
 +  assert.equal(spec.desiredState, 'Suspended');
 +  assert.equal(spec.automountServiceAccountToken, false);
@@ -894,13 +909,101 @@ index 0000000000..8cea1ecc3d
 +  assert.equal(canIssue(other, secret), false);
 +  assert.equal(canIssue(undefined, secret), false);
 +});
++
++test('read after Secret creation and retry only the start PATCH with fresh versions', async () => {
++  const { calls, client } = fixture(false, (row, method) => {
++    if (method === 'POST') row.metadata.resourceVersion = '3';
++    if (method === 'PATCH' && row.metadata.resourceVersion === '3')
++      row.metadata.resourceVersion = '4';
++  });
++  await client.create('alice', id, 'small');
++  assert.deepEqual(
++    calls.map((call) => call.method),
++    ['POST', 'POST', 'GET', 'PATCH', 'GET', 'PATCH'],
++  );
++  assert.deepEqual(
++    calls
++      .filter((call) => call.method === 'PATCH')
++      .map((call) => call.body.metadata.resourceVersion),
++    ['3', '4'],
++  );
++  assert.equal((await client.get('alice', id))?.spec.desiredState, 'Running');
++});
++
++test('surface the last conflict after three start attempts without replaying creates', async () => {
++  let version = 2;
++  const { calls, client } = fixture(false, (row, method) => {
++    if (method === 'PATCH') row.metadata.resourceVersion = String(++version);
++  });
++  await assert.rejects(
++    client.create('alice', id, 'small'),
++    (err) => err instanceof KubeApiError && err.status === 409,
++  );
++  assert.deepEqual(
++    calls.map((call) => call.method),
++    ['POST', 'POST', 'GET', 'PATCH', 'GET', 'PATCH', 'GET', 'PATCH'],
++  );
++});
++
++test('stop immediately on a replaced, foreign, missing or terminating guest after conflict', async () => {
++  for (const change of ['uid', 'owner', 'deleting', 'missing'] as const) {
++    const { calls, client } = fixture(false, (row, method) => {
++      if (method === 'GET' && change === 'missing' && row.metadata.resourceVersion === '4')
++        return false;
++      if (method !== 'PATCH') return;
++      row.metadata.resourceVersion = '4';
++      if (change === 'uid') row.metadata.uid = 'replacement';
++      if (change === 'owner') row.metadata.annotations = {};
++      if (change === 'deleting') row.metadata.deletionTimestamp = '2030-01-01T00:00:00Z';
++    });
++    await assert.rejects(client.create('alice', id, 'small'));
++    assert.deepEqual(
++      calls.map((call) => call.method),
++      ['POST', 'POST', 'GET', 'PATCH', 'GET'],
++    );
++  }
++});
++
++test('never retry a non-conflict response or an error that merely mentions 409', async () => {
++  for (const failure of [new KubeApiError(403), new Error('HTTP 409')]) {
++    const { calls, client } = fixture(false, (_, method) => {
++      if (method === 'PATCH') throw failure;
++    });
++    await assert.rejects(client.create('alice', id, 'small'), (err) => err === failure);
++    assert.deepEqual(
++      calls.map((call) => call.method),
++      ['POST', 'POST', 'GET', 'PATCH'],
++    );
++  }
++});
++
++test('a concurrent start is a success, but a terminating guest must never start', async () => {
++  for (const deleting of [true, false]) {
++    const { calls, client } = fixture(false, (row, method) => {
++      if (method !== 'GET') return;
++      row.spec.desiredState = 'Running';
++      if (deleting) row.metadata.deletionTimestamp = '2030-01-01T00:00:00Z';
++    });
++    const creation = client.create('alice', id, 'small');
++    if (deleting) await assert.rejects(creation, /delet/i);
++    else await creation;
++    assert.deepEqual(
++      calls.map((call) => call.method),
++      ['POST', 'POST', 'GET'],
++    );
++  }
++});
 diff --git a/apps/server/src/services/rc/workspace.ts b/apps/server/src/services/rc/workspace.ts
 new file mode 100644
-index 0000000000..f15f65bf7e
+index 0000000000..278870af32
 --- /dev/null
 +++ b/apps/server/src/services/rc/workspace.ts
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,257 @@
 +import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
++
++import { KubeApiError } from './kubernetes';
++
++const START_ATTEMPTS = 3;
 +
 +export const apiVersion = 'workspaces.rc.ayaka.io/v1alpha1';
 +export const idPattern = /^rc-[a-f0-9]{32}$/;
@@ -1082,7 +1185,25 @@ index 0000000000..f15f65bf7e
 +      },
 +      stringData: { bootstrap: secret },
 +    });
-+    await this.setState(row, 'Running');
++    await this.startCreatedWorkspace(userId, id, row.metadata.uid);
++  }
++
++  private async startCreatedWorkspace(userId: string, id: string, uid: string) {
++    // The controller can write finalizers or status during Secret registration.
++    // Only retry the versioned transition, never either provisioning POST.
++    for (let attempt = 1; attempt <= START_ATTEMPTS; attempt++) {
++      const current = await this.get(userId, id);
++      if (!current || current.metadata.uid !== uid)
++        throw new Error('Created workspace disappeared or was replaced');
++      try {
++        // setState rejects deletion, skips an already-running guest and pins the PATCH to this read.
++        await this.setState(current, 'Running');
++        return;
++      } catch (error) {
++        if (!(error instanceof KubeApiError) || error.status !== 409 || attempt === START_ATTEMPTS)
++          throw error;
++      }
++    }
 +  }
 +
 +  async setState(
